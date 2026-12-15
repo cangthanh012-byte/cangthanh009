@@ -1,12 +1,37 @@
+# -*- coding: utf-8 -*-
+"""
+QUASAR Key Server - bản nâng cấp
+--------------------------------
+- Quản lý key: tạo, gia hạn, khóa/mở khóa, reset HWID, xóa, xuất CSV/JSON, dọn key hết hạn
+- Xác thực HWID + heartbeat cho client (single HWID / đa thiết bị 1 online)
+- Trang Remote config cho thiết bị phụ (aim settings)
+
+Chạy:
+    pip install -r requirements.txt
+    python key_server_3.py
+
+Biến môi trường:
+    SECRET_KEY      Khóa bí mật phiên đăng nhập (tự lưu file secret_key.txt nếu để trống)
+    DATABASE_URL    Chuỗi PostgreSQL (để trống = lưu file keys_db.json)
+    ADMIN_USER      Tài khoản admin (mặc định: cang2008)
+    ADMIN_PASS      Mật khẩu admin lần đầu (nên đặt; sau khi đổi sẽ lưu hash)
+    HOST / PORT     Máy cổng lắng nghe (mặc định 0.0.0.0:5000)
+"""
+
 import os
+import io
+import csv
 import json
 import time
 import uuid
 import secrets
+import logging
 import threading
-from datetime import datetime
+from datetime import timedelta
+
 from werkzeug.security import generate_password_hash, check_password_hash
-from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
+from flask import (Flask, request, jsonify, render_template_string, session,
+                   redirect, url_for, Response)
 
 try:
     import psycopg2
@@ -14,13 +39,54 @@ try:
 except ImportError:
     psycopg2 = None
 
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("quasar")
+
+# --------------------------------------------------------------------------- #
+# Cấu hình
+# --------------------------------------------------------------------------- #
+
+SECRET_FILE = "secret_key.txt"
+
+
+def _get_secret_key():
+    """Lấy SECRET_KEY từ env; nếu trống thì tạo và lưu đĩa để không reset session khi restart."""
+    env = os.environ.get("SECRET_KEY", "").strip()
+    if env:
+        return env
+    if os.path.exists(SECRET_FILE):
+        try:
+            with open(SECRET_FILE, "r", encoding="utf-8") as f:
+                v = f.read().strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    v = secrets.token_hex(32)
+    try:
+        with open(SECRET_FILE, "w", encoding="utf-8") as f:
+            f.write(v)
+        os.chmod(SECRET_FILE, 0o600)
+    except OSError:
+        pass
+    return v
+
+
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.secret_key = _get_secret_key()
+app.permanent_session_lifetime = timedelta(days=7)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    MAX_CONTENT_LENGTH=1 * 1024 * 1024,
+)
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
 DB_FILE = "keys_db.json"
-DB_LOCK = threading.Lock()
+DB_LOCK = threading.Lock()      # khóa I/O storage dưới (PG conn / file)
+STATE_LOCK = threading.RLock()  # khóa đọc-sửa-ghi toàn bộ state, tránh mất dữ liệu khi đồng thời
 
 ADMIN_USER = os.environ.get("ADMIN_USER", "cang2008")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "Tcang2008@")
@@ -65,12 +131,49 @@ DEFAULT_REMOTE_CFG = {
     "noricoi_enable": False,
 }
 
+# --------------------------------------------------------------------------- #
+# Rate limit đăng nhập (chống brute force, in-memory đơn giản)
+# --------------------------------------------------------------------------- #
+
+LOGIN_FAILS = {}
+LOGIN_MAX_FAIL = 6
+LOGIN_WINDOW = 300  # giây
+
+
+def _client_ip():
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+
+def _login_rate_ok(ip):
+    now = time.time()
+    arr = [t for t in LOGIN_FAILS.get(ip, []) if now - t < LOGIN_WINDOW]
+    LOGIN_FAILS[ip] = arr
+    return len(arr) < LOGIN_MAX_FAIL
+
+
+def _login_record_fail(ip):
+    LOGIN_FAILS.setdefault(ip, []).append(time.time())
+
+
+def _login_clear(ip):
+    LOGIN_FAILS.pop(ip, None)
+
+# --------------------------------------------------------------------------- #
+# Storage: PostgreSQL (nếu có DATABASE_URL) hoặc file JSON
+# --------------------------------------------------------------------------- #
+
+
 def _use_pg():
     return bool(DATABASE_URL and psycopg2 is not None)
+
 
 def _pg_conn():
     sslmode = "require" if ("localhost" not in DATABASE_URL and "127.0.0.1" not in DATABASE_URL) else "prefer"
     return psycopg2.connect(DATABASE_URL, sslmode=sslmode)
+
 
 def init_storage():
     if not _use_pg():
@@ -87,6 +190,7 @@ def init_storage():
                 """)
             conn.commit()
 
+
 def _pg_get_json(key_name, default_val):
     init_storage()
     with DB_LOCK:
@@ -97,6 +201,7 @@ def _pg_get_json(key_name, default_val):
                 if not row:
                     return default_val
                 return row["v"]
+
 
 def _pg_set_json(key_name, val):
     init_storage()
@@ -113,6 +218,7 @@ def _pg_set_json(key_name, val):
                 """, (key_name, payload, now))
             conn.commit()
 
+
 def load_db():
     if _use_pg():
         try:
@@ -122,7 +228,8 @@ def load_db():
             data.setdefault("keys", {})
             data.setdefault("remotes", {})
             return data
-        except Exception:
+        except Exception as e:
+            logger.warning("Đọc PostgreSQL thất bại, dùng dữ liệu rỗng: %s", e)
             return {"keys": {}, "remotes": {}}
 
     with DB_LOCK:
@@ -131,13 +238,13 @@ def load_db():
         try:
             with open(DB_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                if "keys" not in data:
-                    data["keys"] = {}
-                if "remotes" not in data:
-                    data["remotes"] = {}
+                data.setdefault("keys", {})
+                data.setdefault("remotes", {})
                 return data
-        except Exception:
+        except Exception as e:
+            logger.warning("Đọc file JSON thất bại: %s", e)
             return {"keys": {}, "remotes": {}}
+
 
 def save_db(data):
     if _use_pg():
@@ -145,8 +252,20 @@ def save_db(data):
         return
 
     with DB_LOCK:
-        with open(DB_FILE, "w", encoding="utf-8") as f:
+        tmp = DB_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4, ensure_ascii=False)
+        os.replace(tmp, DB_FILE)
+
+
+def _mutate_db(handler):
+    """Đọc -> sửa -> ghi trong cùng một khóa để không mất thay đổi khi nhiều request chạy song song."""
+    with STATE_LOCK:
+        db = load_db()
+        result = handler(db)
+        save_db(db)
+        return result
+
 
 def _load_admin_hash():
     if _use_pg():
@@ -165,6 +284,7 @@ def _load_admin_hash():
         except Exception:
             return None
 
+
 def _save_admin_hash(pw_hash):
     if _use_pg():
         _pg_set_json("admin_cfg", {"pass_hash": pw_hash, "updated_at": time.time()})
@@ -176,15 +296,22 @@ def _save_admin_hash(pw_hash):
             json.dump({"pass_hash": pw_hash, "updated_at": time.time()}, f)
         os.replace(tmp, ADMIN_FILE)
 
+
 def verify_admin_password(pw):
     pw_hash = _load_admin_hash()
     if pw_hash:
         return check_password_hash(pw_hash, pw)
     return secrets.compare_digest(pw.encode("utf-8"), ADMIN_PASS.encode("utf-8"))
 
+
 def generate_key_code(prefix="QUASAR"):
     raw = secrets.token_hex(4).upper()
     return f"{prefix}-{raw[:4]}-{raw[4:]}"
+
+
+# --------------------------------------------------------------------------- #
+# Templates
+# --------------------------------------------------------------------------- #
 
 LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="vi">
@@ -199,41 +326,54 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 :root{--bg:#0b0f14;--surface:#121821;--surface2:#171e29;--border:#243042;--text:#e6edf3;--muted:#8b98a9;--accent:#19e3b1;--danger:#f0524f}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;color:var(--text);
-font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-background:radial-gradient(900px 500px at 50% -10%,rgba(25,227,177,.14),transparent 60%),var(--bg)}
-.box{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:32px 28px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
-.logo{width:48px;height:48px;border-radius:12px;background:var(--accent);display:grid;place-items:center;margin:0 auto 14px}
-h2{margin:0;text-align:center;font-size:20px;letter-spacing:.12em}
+font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;position:relative;overflow:hidden;
+background:var(--bg)}
+body::before,body::after{content:"";position:absolute;border-radius:50%;filter:blur(90px);opacity:.16;pointer-events:none}
+body::before{width:420px;height:420px;background:var(--accent);top:-160px;left:-120px}
+body::after{width:380px;height:380px;background:#3b82f6;bottom:-160px;right:-100px;opacity:.10}
+.box{position:relative;width:100%;max-width:400px;background:linear-gradient(180deg,rgba(255,255,255,.03),transparent 40%),var(--surface);
+border:1px solid var(--border);border-radius:18px;padding:34px 30px;box-shadow:0 24px 70px rgba(0,0,0,.55)}
+.logo{width:54px;height:54px;border-radius:14px;background:linear-gradient(135deg,var(--accent),#0fb98f);display:grid;place-items:center;margin:0 auto 16px;box-shadow:0 8px 24px rgba(25,227,177,.25)}
+h2{margin:0;text-align:center;font-size:20px;letter-spacing:.14em;font-weight:800}
 h2 span{color:var(--accent)}
-.sub{text-align:center;color:var(--muted);font-size:13px;margin:6px 0 24px}
-label{display:block;font-size:12px;color:var(--muted);margin:14px 0 6px}
+.sub{text-align:center;color:var(--muted);font-size:13px;margin:8px 0 26px}
+label{display:block;font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600}
 .field{position:relative}
-input{width:100%;padding:11px 12px;background:var(--bg);border:1px solid var(--border);border-radius:10px;color:var(--text);font:inherit;font-size:14px;outline:none;transition:border-color .15s,box-shadow .15s}
+.field svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--muted);pointer-events:none}
+input{width:100%;padding:11px 12px 11px 36px;background:var(--bg);border:1px solid var(--border);border-radius:10px;color:var(--text);font:inherit;font-size:14px;outline:none;transition:border-color .15s,box-shadow .15s}
 input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(25,227,177,.15)}
+input.pw{padding-right:64px}
 .eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:none;border:0;color:var(--muted);cursor:pointer;padding:6px 8px;font-size:12px;font-family:inherit}
 .eye:hover{color:var(--text)}
-button.go{width:100%;margin-top:22px;padding:12px;border:0;border-radius:10px;background:var(--accent);color:#04120d;font:inherit;font-weight:700;font-size:14px;cursor:pointer;transition:filter .15s,transform .05s}
+button.go{width:100%;margin-top:24px;padding:12px;border:0;border-radius:10px;background:linear-gradient(135deg,var(--accent),#0fb98f);color:#04120d;font:inherit;font-weight:700;font-size:14px;cursor:pointer;transition:filter .15s,transform .05s;box-shadow:0 10px 26px rgba(25,227,177,.22)}
 button.go:hover{filter:brightness(1.08)}
 button.go:active{transform:translateY(1px)}
-.err{margin-top:16px;padding:10px 12px;border-radius:10px;background:rgba(240,82,79,.1);border:1px solid rgba(240,82,79,.35);color:#ff8a87;font-size:13px;text-align:center}
+.err{margin-top:16px;padding:10px 12px;border-radius:10px;background:rgba(240,82,79,.1);border:1px solid rgba(240,82,79,.35);color:#ff8a87;font-size:13px;text-align:center;animation:shake .3s ease}
+@keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-5px)}75%{transform:translateX(5px)}}
+.foot{margin-top:18px;text-align:center;color:var(--muted);font-size:11px}
 </style>
 </head>
 <body>
 <div class="box">
-  <div class="logo"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#04120d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3"/></svg></div>
+  <div class="logo"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#04120d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3"/></svg></div>
   <h2>QUASAR <span>ADMIN</span></h2>
-  <div class="sub">Đăng nhập để quản lý key</div>
+  <div class="sub">Đăng nhập để quản lý key hệ thống</div>
   <form method="POST" autocomplete="on">
     <label for="u">Tài khoản</label>
-    <input id="u" type="text" name="username" placeholder="Nhập tài khoản" autocomplete="username" required autofocus>
+    <div class="field">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>
+      <input id="u" type="text" name="username" placeholder="Nhập tài khoản" autocomplete="username" required autofocus>
+    </div>
     <label for="p">Mật khẩu</label>
     <div class="field">
-      <input id="p" type="password" name="password" placeholder="Nhập mật khẩu" autocomplete="current-password" required style="padding-right:64px">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+      <input id="p" class="pw" type="password" name="password" placeholder="Nhập mật khẩu" autocomplete="current-password" required>
       <button type="button" class="eye" id="eye">Hiện</button>
     </div>
     <button class="go" type="submit">Đăng nhập</button>
   </form>
   {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+  <div class="foot">QUASAR Key System · Khu vực quản trị</div>
 </div>
 <script>
 var p=document.getElementById("p"),e=document.getElementById("eye");
@@ -257,13 +397,14 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.45}
-.wrap{max-width:1240px;margin:0 auto;padding:0 20px 60px}
+body::before{content:"";position:fixed;inset:0;background:radial-gradient(900px 420px at 80% -10%,rgba(25,227,177,.08),transparent 60%),radial-gradient(700px 380px at -10% 20%,rgba(59,130,246,.06),transparent 60%);pointer-events:none}
+.wrap{max-width:1240px;margin:0 auto;padding:0 20px 60px;position:relative}
 section{scroll-margin-top:84px;margin-top:22px}
 /* top bar */
 .topbar{position:sticky;top:0;z-index:30;background:rgba(11,15,20,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
 .topbar .in{max-width:1240px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:20px}
 .brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:.1em;white-space:nowrap}
-.brand i{width:30px;height:30px;border-radius:8px;background:var(--accent);display:grid;place-items:center}
+.brand i{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#0fb98f);display:grid;place-items:center;box-shadow:0 6px 18px rgba(25,227,177,.25)}
 .brand span{color:var(--accent)}
 nav{display:flex;gap:4px;flex:1}
 nav a{color:var(--muted);text-decoration:none;padding:7px 12px;border-radius:8px;font-weight:600;font-size:13px;transition:.15s}
@@ -275,14 +416,15 @@ nav a.on{color:var(--accent);background:rgba(25,227,177,.1)}
 .logout:hover{background:rgba(240,82,79,.12)}
 /* cards */
 .card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px}
-.card h3{margin:0 0 14px;font-size:15px;display:flex;align-items:center;gap:8px}
+.card h3{margin:0 0 14px;font-size:15px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .card h3 small{color:var(--muted);font-weight:500;font-size:12px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:22px}
-.stat{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px;cursor:pointer;transition:.15s;text-align:left;color:inherit;font:inherit}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-top:22px}
+.stat{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px;cursor:pointer;transition:.15s;text-align:left;color:inherit;font:inherit;position:relative;overflow:hidden}
 .stat:hover{border-color:#34445c;transform:translateY(-1px)}
 .stat .n{font-size:28px;font-weight:800;line-height:1.1}
 .stat .l{color:var(--muted);font-size:12px;margin-top:4px}
-.stat.s-ok .n{color:var(--ok)}.stat.s-exp .n{color:var(--warn)}.stat.s-lock .n{color:var(--danger)}.stat.s-all .n{color:var(--accent)}
+.stat .ico{position:absolute;right:12px;top:12px;opacity:.5}
+.stat.s-ok .n{color:var(--ok)}.stat.s-exp .n{color:var(--warn)}.stat.s-lock .n{color:var(--danger)}.stat.s-all .n{color:var(--accent)}.stat.s-online .n{color:var(--blue)}
 /* form */
 .form{display:grid;grid-template-columns:1fr 1.5fr 1.6fr 100px auto;gap:12px;align-items:end}
 .f label{display:block;color:var(--muted);font-size:12px;margin-bottom:6px;font-weight:600}
@@ -296,7 +438,7 @@ button:disabled{opacity:.5;cursor:wait}
 .btn-blue{background:var(--blue);border-color:var(--blue);color:#fff}
 .btn-red{background:rgba(240,82,79,.14);border-color:rgba(240,82,79,.5);color:#ff8a87}
 .btn-warn{background:rgba(224,160,48,.14);border-color:rgba(224,160,48,.5);color:#f0b84a}
-.ghost{background:transparent}
+.ghost{background:transparent;color:var(--muted)}
 /* result */
 .result{display:none;margin-top:16px;border:1px solid rgba(25,227,177,.4);background:rgba(25,227,177,.06);border-radius:12px;padding:14px}
 .result.show{display:block;animation:pop .25s ease}
@@ -307,7 +449,7 @@ button:disabled{opacity:.5;cursor:wait}
 .ritem{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg);border:1px solid var(--border);border-radius:9px;padding:7px 8px 7px 12px}
 @keyframes pop{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 /* toolbar + search */
-.toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
 .search{position:relative;flex:1;min-width:240px;max-width:460px}
 .search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--muted);pointer-events:none}
 .search input{padding-left:36px;padding-right:32px}
@@ -345,7 +487,10 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
 .b-lock{background:rgba(240,82,79,.14);color:#ff7a77}
 .b-exp{background:rgba(224,160,48,.14);color:var(--warn)}
 .sub{color:var(--muted);font-size:11px}
-.hw{font-size:11px;color:var(--muted);line-height:1.6;font-family:var(--mono)}
+.hw{font-size:11px;color:var(--muted);line-height:1.7;font-family:var(--mono)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);display:inline-block;margin-right:5px;vertical-align:middle}
+.dot.on{background:var(--ok);box-shadow:0 0 7px rgba(63,185,80,.8);animation:pulse 1.6s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
 .acts{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
 .acts select{width:auto;padding:5px 6px;font-size:12px}
 .acts button{padding:5px 9px;font-size:12px}
@@ -385,10 +530,11 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
 <div class="wrap">
   <section id="overview" style="margin-top:0">
     <div class="stats">
-      <button class="stat s-all" data-f="all"><div class="n" id="st-all">0</div><div class="l">Tổng số key</div></button>
-      <button class="stat s-ok" data-f="active"><div class="n" id="st-active">0</div><div class="l">Đang hoạt động</div></button>
-      <button class="stat s-exp" data-f="expired"><div class="n" id="st-expired">0</div><div class="l">Hết hạn</div></button>
-      <button class="stat s-lock" data-f="locked"><div class="n" id="st-locked">0</div><div class="l">Đã khóa</div></button>
+      <button class="stat s-all" data-f="all"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg><div class="n" id="st-all">0</div><div class="l">Tổng số key</div></button>
+      <button class="stat s-ok" data-f="active"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg><div class="n" id="st-active">0</div><div class="l">Đang hoạt động</div></button>
+      <button class="stat s-exp" data-f="expired"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><div class="n" id="st-expired">0</div><div class="l">Hết hạn</div></button>
+      <button class="stat s-lock" data-f="locked"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><div class="n" id="st-locked">0</div><div class="l">Đã khóa</div></button>
+      <div class="stat s-online"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01"/><circle cx="12" cy="22" r=".5" fill="currentColor"/></svg><div class="n" id="st-online">0</div><div class="l">Đang online (60s)</div></div>
     </div>
   </section>
 
@@ -435,6 +581,10 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
         <button data-f="expired">Hết hạn</button>
         <button data-f="locked">Đã khóa</button>
       </div>
+      <button class="ghost" id="btn-refresh" title="Tải lại dữ liệu">↻ Tải lại</button>
+      <button class="btn-blue" id="btn-csv">Xuất CSV</button>
+      <button class="ghost" id="btn-json">Xuất JSON</button>
+      <button class="btn-red" id="btn-purge">Xóa key hết hạn</button>
       <span class="count" id="count-info"></span>
     </div>
     <div class="tw">
@@ -496,10 +646,22 @@ function remainText(exp,now){
   if(h>0)return "Còn "+h+" giờ "+m+" phút";
   return "Còn "+Math.max(1,m)+" phút";
 }
+function ago(ts){
+  if(!ts)return "-";
+  var s=Date.now()/1000-ts;
+  if(s<10)return "vừa xong";
+  if(s<60)return Math.floor(s)+" giây trước";
+  if(s<3600)return Math.floor(s/60)+" phút trước";
+  if(s<86400)return Math.floor(s/3600)+" giờ trước";
+  return Math.floor(s/86400)+" ngày trước";
+}
 function statusOf(k,now){
   if(k.locked)return "locked";
   if(k.expires_at!==null&&k.expires_at!==undefined&&now>=k.expires_at)return "expired";
   return "active";
+}
+function isOnline(k,now){
+  return !!(k.last_seen&&(now-k.last_seen<60)&&statusOf(k,now)==="active");
 }
 function toast(msg,err){
   var t=document.createElement("div");t.className="toast"+(err?" err":"");t.textContent=msg;
@@ -522,7 +684,7 @@ function doCopy(text,label){
 }
 async function api(path,body){
   try{
-    var r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    var r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
     if(r.status===401){location.href="/login";return null;}
     var data=await r.json().catch(function(){return null;});
     if(!r.ok){toast((data&&data.msg)||"Thao tác thất bại",true);return null;}
@@ -547,10 +709,11 @@ function matches(k,terms){
   return terms.every(function(t){return hay.indexOf(t)>=0;});
 }
 function render(){
-  var now=Date.now()/1000,cnt={all:KEYS.length,active:0,expired:0,locked:0};
-  KEYS.forEach(function(k){cnt[statusOf(k,now)]++;});
+  var now=Date.now()/1000,cnt={all:KEYS.length,active:0,expired:0,locked:0,online:0};
+  KEYS.forEach(function(k){cnt[statusOf(k,now)]++;if(isOnline(k,now))cnt.online++;});
   ["all","active","expired","locked"].forEach(function(s){$("st-"+s).textContent=cnt[s];});
-  $("sub-count").textContent="("+KEYS.length+" key)";
+  $("st-online").textContent=cnt.online;
+  $("sub-count").textContent="("+KEYS.length+" key · "+cnt.online+" online)";
   var terms=fold(query).split(/\s+/).filter(Boolean);
   var list=KEYS.filter(function(k){return (filter==="all"||statusOf(k,now)===filter)&&matches(k,terms);});
   $("count-info").textContent="Hiển thị "+list.length+" / "+KEYS.length+" key";
@@ -560,19 +723,23 @@ function render(){
     return;
   }
   tb.innerHTML=list.map(function(k){
-    var st=statusOf(k,now),kk=esc(k.key);
+    var st=statusOf(k,now),kk=esc(k.key),on=isOnline(k,now);
     var badge=st==="locked"?'<span class="badge b-lock">Đã khóa</span>':st==="expired"?'<span class="badge b-exp">Hết hạn</span>':'<span class="badge b-ok">Hoạt động</span>';
     var ext=extChoice[k.key]||"24h";
     var opts=[["24h","+24H"],["7d","+7D"],["30d","+1M"],["perm","Vĩnh viễn"]].map(function(o){
       return '<option value="'+o[0]+'"'+(o[0]===ext?" selected":"")+">"+o[1]+"</option>";
     }).join("");
+    var sess=k.active_session?'<br>Session: '+esc(k.active_session.slice(0,8))+"...":"";
     return '<tr'+(fresh[k.key]?' class="fresh"':"")+'>'+
       '<td data-label="Key"><div class="keycell"><code class="key">'+highlight(k.key,query)+'</code><button class="icon-btn" data-act="copy" data-key="'+kk+'" title="Sao chép key">'+COPY_SVG+'</button></div></td>'+
       '<td data-label="Gói">'+esc(DUR_TEXT[k.duration_type]||k.duration_type)+'</td>'+
       '<td data-label="Chế độ">'+esc(MODE_TEXT[k.mode]||k.mode)+'</td>'+
       '<td data-label="Trạng thái">'+badge+'</td>'+
       '<td data-label="Hết hạn"><div>'+esc(fmtDate(k.expires_at))+'</div><div class="sub">'+esc(remainText(k.expires_at,now))+'</div></td>'+
-      '<td data-label="HWID"><div class="hw">HWID: '+highlight(k.bound_hwid||"Chưa gắn",query)+'<br>Active: '+esc(k.active_hwid||"-")+'<br>Session: '+esc(k.active_session?k.active_session.slice(0,8)+"...":"-")+'</div></td>'+
+      '<td data-label="HWID"><div class="hw"><span class="dot'+(on?' on':'')+'" title="'+(on?'Đang online':'Ngoại tuyến')+'"></span>'+
+      'HWID: '+(k.bound_hwid?highlight(k.bound_hwid,query):"Chưa gắn")+
+      '<br>Active: '+esc(k.active_hwid||"-")+
+      '<br>Last seen: '+esc(ago(k.last_seen))+sess+'</div></td>'+
       '<td data-label="Ghi chú">'+highlight(k.note||"",query)+'</td>'+
       '<td data-label="Thao tác"><div class="acts">'+
         '<select data-ext="'+kk+'">'+opts+'</select>'+
@@ -632,6 +799,35 @@ $("r-list").addEventListener("click",function(e){var b=e.target.closest("button[
 $("r-copyall").addEventListener("click",function(){doCopy(lastCreated.join("\n"),lastCreated.length+" key");});
 $("r-close").addEventListener("click",function(){$("result").classList.remove("show");});
 
+/* ---------- export + purge ---------- */
+function download(name,text,mime){
+  var blob=new Blob([text],{type:mime});
+  var a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);a.download=name;
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(function(){URL.revokeObjectURL(a.href);},800);
+}
+async function exportData(fmt){
+  var r=await fetch("/api/admin/export?format="+fmt);
+  if(r.status===401){location.href="/login";return;}
+  if(!r.ok){toast("Xuất dữ liệu thất bại",true);return;}
+  var txt=await r.text();
+  var stamp=new Date().toISOString().slice(0,10);
+  download("quasar_keys_"+stamp+"."+(fmt==="csv"?"csv":"json"),txt,fmt==="csv"?"text/csv;charset=utf-8":"application/json");
+  toast("Đã xuất "+fmt.toUpperCase());
+}
+$("btn-csv").addEventListener("click",function(){exportData("csv");});
+$("btn-json").addEventListener("click",function(){exportData("json");});
+$("btn-refresh").addEventListener("click",function(){loadKeys();toast("Đã làm mới dữ liệu");});
+$("btn-purge").addEventListener("click",async function(){
+  if(!confirm("Xóa toàn bộ key đã hết hạn? Thao tác này không thể hoàn tác."))return;
+  var b=$("btn-purge");b.disabled=true;
+  var res=await api("/api/admin/purge_expired",{});
+  b.disabled=false;
+  if(res)toast("Đã xóa "+(res.removed||0)+" key hết hạn");
+  loadKeys();
+});
+
 /* ---------- filter ---------- */
 function setFilter(f){
   filter=f;
@@ -639,7 +835,7 @@ function setFilter(f){
   render();
 }
 $("seg").addEventListener("click",function(e){var b=e.target.closest("button[data-f]");if(b)setFilter(b.getAttribute("data-f"));});
-Array.prototype.forEach.call(document.querySelectorAll(".stat"),function(s){
+Array.prototype.forEach.call(document.querySelectorAll(".stat[data-f]"),function(s){
   s.addEventListener("click",function(){setFilter(s.getAttribute("data-f"));$("keys").scrollIntoView();});
 });
 
@@ -736,7 +932,7 @@ $("btn-pw").addEventListener("click",changePw);
 loadKeys();
 setInterval(function(){
   var a=document.activeElement;
-  if(a&&a.tagName==="SELECT"&&a.closest("#tbody"))return;
+  if(a&&(a.tagName==="SELECT"||a.id==="q"))return;
   loadKeys();
 },5000);
 })();
@@ -745,37 +941,87 @@ setInterval(function(){
 </html>
 """
 
-REMOTE_HTML = """<!DOCTYPE html><html><head>
+REMOTE_HTML = r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="color-scheme" content="dark">
 <title>QUASAR REMOTE - {{ sid }}</title>
 <style>
+:root{--bg:#0b0f14;--surface:#121821;--surface2:#171e29;--border:#243042;--text:#e6edf3;--muted:#8b98a9;--accent:#19e3b1;--blue:#3b82f6;--danger:#f0524f;--warn:#e0a030;--ok:#3fb950;--mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:#111;color:#0fc;font-family:monospace;padding:10px}
-h1{color:#0ff;font-size:18px;text-align:center;margin-bottom:4px}
-.sub{color:#888;font-size:10px;text-align:center;margin-bottom:10px}
-h2{color:#0fc;font-size:13px;margin:12px 0 6px;border-bottom:1px solid #0fc;padding-bottom:2px}
-.row{display:flex;align-items:center;justify-content:space-between;background:#1a1a1a;padding:6px;margin:3px 0;border-radius:4px}
-.lbl{font-size:11px;flex:1;color:#ccc}
-.badge{background:#083;color:#0ff;padding:2px 6px;border-radius:3px;font-size:11px;font-weight:bold;margin-right:6px}
-input[type=number]{width:70px;background:#222;color:#0ff;border:1px solid #333;padding:4px;font-size:11px;text-align:center;border-radius:3px}
-select{width:140px;background:#222;color:#0ff;border:1px solid #0fc;padding:5px;font-size:11px;border-radius:3px}
-button{background:#333;color:#0fc;border:1px solid #0fc;padding:4px 10px;font-size:11px;border-radius:3px;font-family:monospace;cursor:pointer}
-button.on{background:#0a4;color:#fff;border-color:#0a4}
-button.off{background:#a22;color:#fff;border-color:#a22}
-.key-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:6px}
-.key-btn{background:#1c1c1c;color:#ccc;border:1px solid #333;padding:6px 4px;font-size:10px;border-radius:3px;text-align:center}
-.key-btn.active{background:#009977;color:#fff;border-color:#0ff;font-weight:bold}
-</style></head><body>
-<h1>QUASAR REMOTE</h1>
-<div class="sub">Session: {{ sid }}</div>
-<div id="c"></div>
+body{background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px;min-height:100vh;padding-bottom:86px}
+body::before{content:"";position:fixed;inset:0;background:radial-gradient(700px 320px at 50% -10%,rgba(25,227,177,.10),transparent 60%);pointer-events:none}
+.topbar{position:sticky;top:0;z-index:30;background:rgba(11,15,20,.9);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+.topin{max-width:760px;margin:0 auto;padding:12px 16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.brand{font-weight:800;letter-spacing:.12em}
+.brand span{color:var(--accent)}
+.meta{display:flex;align-items:center;gap:12px;margin-left:auto;flex-wrap:wrap}
+.syn{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+.syn .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.syn.ok .dot{background:var(--ok);box-shadow:0 0 7px rgba(63,185,80,.8)}
+.syn.bad .dot{background:var(--danger)}
+.remain{font-size:12px;color:var(--accent);font-weight:600;font-family:var(--mono)}
+.switch{position:relative;width:48px;height:27px;background:var(--border);border:0;border-radius:999px;cursor:pointer;transition:background .2s;flex:none}
+.switch.on{background:var(--accent)}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:21px;height:21px;border-radius:50%;background:#fff;transition:left .2s}
+.switch.on::after{left:24px}
+.masterlab{font-size:12px;color:var(--muted)}
+.wrap{max-width:760px;margin:0 auto;padding:16px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:14px}
+.card h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:10px;font-weight:700}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 4px;border-bottom:1px solid #1a2330}
+.row:last-child{border-bottom:0}
+.lbl{font-size:13px;color:var(--text)}
+.lbl small{display:block;color:var(--muted);font-size:11px}
+.ctl{display:flex;align-items:center;gap:10px;flex:none}
+.numctl{display:flex;align-items:center;gap:8px}
+input[type=range]{width:120px;accent-color:var(--accent)}
+input[type=number]{width:74px;background:var(--bg);color:var(--accent);border:1px solid var(--border);border-radius:8px;padding:6px 8px;font-size:12px;text-align:center;font-family:var(--mono)}
+select{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 9px;font-size:12px;max-width:220px}
+.badge{background:rgba(25,227,177,.12);color:var(--accent);border:1px solid rgba(25,227,177,.3);padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;font-family:var(--mono)}
+.key-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:6px;margin-top:10px}
+.key-btn{background:var(--surface2);color:var(--muted);border:1px solid var(--border);padding:9px 6px;font-size:12px;border-radius:9px;text-align:center;cursor:pointer;transition:.15s}
+.key-btn.active{background:rgba(25,227,177,.14);color:var(--accent);border-color:var(--accent);font-weight:700}
+.err-card{text-align:center;padding:34px 18px;color:var(--warn)}
+.footer{position:fixed;left:0;right:0;bottom:0;background:rgba(11,15,20,.92);backdrop-filter:blur(10px);border-top:1px solid var(--border);padding:10px 16px}
+.footin{max-width:760px;margin:0 auto;display:flex;align-items:center;gap:12px;justify-content:space-between}
+.footin .hint{font-size:11px;color:var(--muted)}
+#btn-reset{background:rgba(224,160,48,.12);border:1px solid rgba(224,160,48,.4);color:#f0b84a;padding:8px 14px;border-radius:9px;font-size:12px;font-weight:700;cursor:pointer}
+#btn-reset:active{filter:brightness(1.2)}
+#toast{position:fixed;left:50%;bottom:70px;transform:translateX(-50%);background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--accent);padding:9px 14px;border-radius:10px;font-size:12px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:50}
+#toast.show{opacity:1}
+@media(max-width:560px){input[type=range]{width:90px}select{max-width:150px}.row{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<header class="topbar"><div class="topin">
+  <div class="brand">QUASAR <span>REMOTE</span></div>
+  <label class="masterlab">Tổng</label>
+  <button class="switch" id="master-sw" aria-label="Công tắc tổng"></button>
+  <div class="meta">
+    <span class="remain" id="remain">…</span>
+    <span class="syn" id="syn"><span class="dot"></span><span id="syn-text">Đang tải…</span></span>
+  </div>
+</div></header>
+
+<main class="wrap" id="c"></main>
+
+<footer class="footer"><div class="footin">
+  <span class="hint" id="last-sync">Chưa đồng bộ</span>
+  <button id="btn-reset">Khôi phục mặc định</button>
+</div></footer>
+<div id="toast"></div>
+
 <script>
 const SID={{ sid | tojson }};
 const TOK={{ tok | tojson }};
 const qBase='sid='+encodeURIComponent(SID)+'&tok='+encodeURIComponent(TOK);
+let cfg={};
+const controls={};
 const sections=[
-{t:'CHỨC NĂNG TỔNG',items:[{k:'master_enable',l:'Công tắc tổng',ty:'bool'}]},
+{t:'CHỨC NĂNG TỔNG',items:[]},
 {t:'MAP PHÍM AIM (CHUỘT + BÀN PHÍM)',ty:'aim_key'},
 {t:'VỊ TRÍ AIM',k:'aim_position',ty:'sel',o:['Đầu','Cổ','Ngực','Bụng','Đùi']},
 {t:'VÙNG NHẬN DIỆN',items:[
@@ -797,127 +1043,225 @@ const sections=[
 {k:'y_smooth_factor',l:'Y smooth',ty:'num',min:0.05,max:1,st:0.05}
 ]},
 {t:'BẬT / TẮT',items:[
-{k:'aim_only_when_firing',l:'Aim',ty:'bool'},
+{k:'aim_only_when_firing',l:'Aim khi đang bắn',ty:'bool'},
 {k:'fast_aim_when_firing',l:'Fast aim',ty:'bool'},
-{k:'y_axis_lock_enable',l:'Khóa Y',ty:'bool'},
+{k:'y_axis_lock_enable',l:'Khóa trục Y',ty:'bool'},
 {k:'stable_y_enable',l:'Ổn định Y',ty:'bool'},
 {k:'anti_jitter_enable',l:'Chống giật',ty:'bool'},
-{k:'hard_sticky_enable',l:'Bám chặt',ty:'bool'},
+{k:'hard_sticky_enable',l:'Bám chặt mục tiêu',ty:'bool'},
 {k:'osks_enable',l:'OSKS',ty:'bool'},
 {k:'noricoi_enable',l:'Noricoi',ty:'bool'}
 ]}
 ];
 const c=document.getElementById('c');
-let cfg={}, aimSelectEl=null, aimBadgeEl=null, aimGridBtns={};
+function h(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e;}
+let toastTimer=null;
+function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),1800);}
+
+function setVal(k,v){
+  fetch('/api/remote/set?'+qBase+'&key='+encodeURIComponent(k)+'&val='+encodeURIComponent(v))
+    .then(r=>{if(r.ok)cfg[k]=v;}).catch(()=>{});
+}
 function applyAimKeyUI(vk,name){
   cfg.aim_key_custom_vk=vk; cfg.aim_key_custom_name=name; cfg.aim_key_mode='Tùy chỉnh';
-  if(aimSelectEl)aimSelectEl.value=String(vk);
-  if(aimBadgeEl)aimBadgeEl.textContent=name+' ('+vk+')';
-  Object.keys(aimGridBtns).forEach(k=>{
-    if(parseInt(k,10)===parseInt(vk,10))aimGridBtns[k].classList.add('active');
-    else aimGridBtns[k].classList.remove('active');
+  const a=controls.aim; if(!a)return;
+  a.sel.value=String(vk);
+  a.badge.textContent=name+' ('+vk+')';
+  Object.keys(a.btns).forEach(k=>{
+    a.btns[k].classList.toggle('active',parseInt(k,10)===parseInt(vk,10));
   });
 }
 function setAimKey(vk){
   fetch('/api/remote/set?'+qBase+'&key=aim_key_custom_vk&val='+encodeURIComponent(parseInt(vk,10)))
     .then(r=>r.ok?r.json():null).then(d=>{if(d&&d.ok&&d.config)applyAimKeyUI(d.config.aim_key_custom_vk,d.config.aim_key_custom_name);});
 }
-function setVal(k,v){
-  fetch('/api/remote/set?'+qBase+'&key='+encodeURIComponent(k)+'&val='+encodeURIComponent(v))
-    .then(r=>{if(r.ok)cfg[k]=v;});
-}
+
 function build(){
-  c.innerHTML=''; aimGridBtns={};
+  c.innerHTML='';
+  Object.keys(controls).forEach(k=>delete controls[k]);
   sections.forEach(sec=>{
-    const h=document.createElement('h2'); h.textContent=sec.t; c.appendChild(h);
+    const card=h('div','card');card.appendChild(h('h2','',sec.t));
     if(sec.ty==='aim_key'){
-      const row=document.createElement('div');row.className='row';
-      const l=document.createElement('span');l.className='lbl';l.textContent='Phím aim hiện tại';
-      const badge=document.createElement('span');badge.className='badge';
-      const curVk=parseInt(cfg.aim_key_custom_vk||6,10);
-      const curName=cfg.aim_key_custom_name||'Chuột Phụ 2';
-      badge.textContent=curName+' ('+curVk+')'; aimBadgeEl=badge;
+      const row=h('div','row');
+      row.appendChild(h('span','lbl','Phím aim hiện tại'));
+      const ctl=h('div','ctl');
+      const badge=h('span','badge','');
       const sel=document.createElement('select');
       (cfg.aim_keys_all||[]).forEach(item=>{
-        const opt=document.createElement('option'); opt.value=String(item.vk);
+        const opt=document.createElement('option');opt.value=String(item.vk);
         opt.textContent=item.name+' ['+item.hex+']';
-        if(parseInt(item.vk,10)===curVk)opt.selected=true;
+        if(parseInt(item.vk,10)===parseInt(cfg.aim_key_custom_vk||6,10))opt.selected=true;
         sel.appendChild(opt);
       });
-      sel.onchange=()=>setAimKey(sel.value); aimSelectEl=sel;
-      row.appendChild(l);row.appendChild(badge);row.appendChild(sel); c.appendChild(row);
-      const grid=document.createElement('div');grid.className='key-grid';
+      sel.onchange=()=>setAimKey(sel.value);
+      ctl.appendChild(badge);ctl.appendChild(sel);row.appendChild(ctl);card.appendChild(row);
+      const grid=h('div','key-grid');const btns={};
       (cfg.aim_keys_all||[]).forEach(item=>{
-        const kb=document.createElement('button');
-        kb.className='key-btn'+(parseInt(item.vk,10)===curVk?' active':'');
-        kb.textContent=item.name; kb.onclick=()=>setAimKey(item.vk);
-        grid.appendChild(kb); aimGridBtns[item.vk]=kb;
+        const kb=h('button','key-btn'+(parseInt(item.vk,10)===parseInt(cfg.aim_key_custom_vk||6,10)?' active':''),item.name);
+        kb.onclick=()=>setAimKey(item.vk);
+        grid.appendChild(kb);btns[item.vk]=kb;
       });
-      c.appendChild(grid); return;
-    }
-    if(sec.ty==='sel'){
-      const row=document.createElement('div');row.className='row';
-      const l=document.createElement('span');l.className='lbl';l.textContent='Vị trí';
+      card.appendChild(grid);
+      controls.aim={sel,badge,btns};
+      applyAimKeyUI(parseInt(cfg.aim_key_custom_vk||6,10),cfg.aim_key_custom_name||'Chuột Phụ 2');
+    }else if(sec.ty==='sel'){
+      const row=h('div','row');row.appendChild(h('span','lbl','Vị trí mục tiêu'));
       const s=document.createElement('select');
       sec.o.forEach(opt=>{
         const o=document.createElement('option');o.value=opt;o.textContent=opt;
-        if(cfg[sec.k]===opt)o.selected=true; s.appendChild(o);
+        if(cfg[sec.k]===opt)o.selected=true;s.appendChild(o);
       });
-      s.onchange=()=>setVal(sec.k,s.value); row.appendChild(l);row.appendChild(s);c.appendChild(row); return;
+      s.onchange=()=>{cfg[sec.k]=s.value;setVal(sec.k,s.value);};
+      row.appendChild(s);card.appendChild(row);
+      controls[sec.k]={kind:'sel',el:s};
+    }else{
+      (sec.items||[]).forEach(it=>{
+        const row=h('div','row');
+        row.appendChild(h('span','lbl',it.l));
+        const ctl=h('div','ctl');
+        if(it.ty==='num'){
+          const wrap=h('div','numctl');
+          const range=document.createElement('input');range.type='range';range.min=it.min;range.max=it.max;range.step=it.st;range.value=cfg[it.k];
+          const num=document.createElement('input');num.type='number';num.min=it.min;num.max=it.max;num.step=it.st;num.value=cfg[it.k];
+          const commit=v=>{v=Math.min(it.max,Math.max(it.min,parseFloat(v)||it.min));range.value=v;num.value=v;setVal(it.k,v);};
+          range.oninput=()=>{num.value=range.value;};
+          range.onchange=()=>commit(range.value);
+          num.onchange=()=>commit(num.value);
+          wrap.appendChild(range);wrap.appendChild(num);ctl.appendChild(wrap);
+          controls[it.k]={kind:'num',range,num};
+        }else if(it.ty==='bool'){
+          const b=h('button','switch'+(cfg[it.k]?' on':''));
+          b.setAttribute('aria-pressed',!!cfg[it.k]);
+          b.onclick=()=>{const nv=!cfg[it.k];cfg[it.k]=nv;paintBool(it.k,b);setVal(it.k,nv);};
+          ctl.appendChild(b);
+          controls[it.k]={kind:'bool',el:b};
+        }
+        row.appendChild(ctl);card.appendChild(row);
+      });
     }
-    sec.items.forEach(it=>{
-      const row=document.createElement('div');row.className='row';
-      const l=document.createElement('span');l.className='lbl';l.textContent=it.l; row.appendChild(l);
-      if(it.ty==='num'){
-        const inp=document.createElement('input'); inp.type='number'; inp.min=it.min; inp.max=it.max; inp.step=it.st; inp.value=cfg[it.k];
-        inp.onchange=()=>{
-          let v=parseFloat(inp.value); v=Math.max(it.min,Math.min(it.max,v)); inp.value=v; setVal(it.k,v);
-        };
-        row.appendChild(inp);
-      } else if(it.ty==='bool'){
-        const b=document.createElement('button'); const isOn=!!cfg[it.k];
-        b.textContent=isOn?'BẬT':'TẮT'; b.className=isOn?'on':'off';
-        b.onclick=()=>{const nv=!cfg[it.k]; setVal(it.k,nv); b.textContent=nv?'BẬT':'TẮT'; b.className=nv?'on':'off';};
-        row.appendChild(b);
-      }
-      c.appendChild(row);
-    });
+    c.appendChild(card);
+  });
+  const ms=document.getElementById('master-sw');
+  ms.classList.toggle('on',!!cfg.master_enable);
+  ms.setAttribute('aria-pressed',!!cfg.master_enable);
+  controls.master_enable={kind:'bool',el:ms};
+}
+function paintBool(k,b){
+  const ctl=controls[k];if(!ctl)return;
+  const el=b||ctl.el;
+  el.classList.toggle('on',!!cfg[k]);
+  el.setAttribute('aria-pressed',!!cfg[k]);
+}
+function paintAll(){
+  Object.keys(controls).forEach(k=>{
+    const ctl=controls[k];if(!ctl)return;
+    const ae=document.activeElement;
+    if(ctl.kind==='bool'){ctl.el.classList.toggle('on',!!cfg[k]);ctl.el.setAttribute('aria-pressed',!!cfg[k]);}
+    else if(ctl.kind==='num'){
+      if(ae!==ctl.range&&ae!==ctl.num){ctl.range.value=cfg[k];ctl.num.value=cfg[k];}
+    }else if(ctl.kind==='sel'&&ae!==ctl.el){ctl.el.value=cfg[k];}
   });
 }
-function pollSync(){
-  fetch('/api/remote/get?'+qBase).then(r=>r.ok?r.json():null).then(d=>{
-    if(!d||!d.ok||!d.config)return;
-    const oldVk=parseInt(cfg.aim_key_custom_vk||0,10);
-    const newVk=parseInt(d.config.aim_key_custom_vk||0,10);
-    cfg=d.config;
-    if(oldVk!==newVk)applyAimKeyUI(newVk,d.config.aim_key_custom_name||'Chuột Phụ 2');
-  }).catch(()=>{});
+function fmtRemain(sec){
+  if(sec===null||sec===undefined)return 'Vĩnh viễn';
+  if(sec<=0)return 'Hết hạn';
+  const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);
+  if(d>0)return 'Còn '+d+'d '+h+'h';
+  if(h>0)return 'Còn '+h+'h '+m+'p';
+  return 'Còn '+Math.max(1,m)+'p';
 }
-fetch('/api/remote/get?'+qBase).then(r=>{if(!r.ok)throw new Error('403');return r.json();})
-  .then(d=>{if(!d.ok||!d.config)throw new Error('403');cfg=d.config;build();setInterval(pollSync,700);})
-  .catch(()=>{c.innerHTML='<div class="row"><span class="lbl">QR không hợp lệ.</span></div>';});
+function setSync(ok){
+  const el=document.getElementById('syn');
+  el.classList.toggle('ok',ok);el.classList.toggle('bad',!ok);
+  document.getElementById('syn-text').textContent=ok?'Đồng bộ':'Mất kết nối';
+}
+function poll(){
+  fetch('/api/remote/get?'+qBase).then(r=>{if(!r.ok)throw 0;return r.json();}).then(d=>{
+    if(!d||!d.ok||!d.config)throw 0;
+    const oldVk=parseInt(cfg.aim_key_custom_vk||0,10);
+    cfg=d.config;
+    paintAll();
+    document.getElementById('remain').textContent=fmtRemain(d.remaining_seconds);
+    if(oldVk!==parseInt(cfg.aim_key_custom_vk||0,10))applyAimKeyUI(cfg.aim_key_custom_vk,cfg.aim_key_custom_name||'Chuột Phụ 2');
+    setSync(true);
+    const now=new Date();
+    document.getElementById('last-sync').textContent='Đồng bộ lúc '+now.toLocaleTimeString('vi-VN');
+  }).catch(()=>setSync(false));
+}
+document.getElementById('master-sw').addEventListener('click',function(){
+  const nv=!cfg.master_enable;cfg.master_enable=nv;paintBool('master_enable');setVal('master_enable',nv);
+  toast(nv?'Đã bật công tắc tổng':'Đã tắt công tắc tổng');
+});
+document.getElementById('btn-reset').addEventListener('click',function(){
+  if(!confirm('Khôi phục toàn bộ cài đặt về mặc định?'))return;
+  fetch('/api/remote/reset?'+qBase).then(r=>r.json()).then(d=>{
+    if(d&&d.ok){cfg=d.config;build();setSync(true);toast('Đã khôi phục mặc định');}
+  }).catch(()=>toast('Không kết nối được máy chủ'));
+});
+fetch('/api/remote/get?'+qBase).then(r=>{if(!r.ok)throw 0;return r.json();})
+  .then(d=>{
+    if(!d||!d.ok||!d.config)throw 0;
+    cfg=d.config;build();
+    document.getElementById('remain').textContent=fmtRemain(d.remaining_seconds);
+    setSync(true);
+    setInterval(poll,1500);
+  })
+  .catch(()=>{
+    c.innerHTML='<div class="card err-card">Phiên không hợp lệ hoặc key đã hết hạn.<br>Vui lòng quét lại QR / mở lại link từ client.</div>';
+    setSync(false);
+  });
 </script>
-</body></html>"""
+</body>
+</html>
+"""
+
+# --------------------------------------------------------------------------- #
+# Routes - admin auth
+# --------------------------------------------------------------------------- #
+
 
 def is_admin():
     return session.get("admin_logged_in") is True
+
+
+@app.after_request
+def _security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    return resp
+
+
+@app.route("/healthz")
+def healthz():
+    return jsonify({"ok": True, "ts": time.time()})
+
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     error = None
     if request.method == "POST":
-        u = request.form.get("username", "").strip()
-        p = request.form.get("password", "")
-        if u == ADMIN_USER and verify_admin_password(p):
-            session["admin_logged_in"] = True
-            return redirect(url_for("admin_panel"))
-        error = "Sai tài khoản hoặc mật khẩu."
+        ip = _client_ip()
+        if not _login_rate_ok(ip):
+            error = "Quá nhiều lần đăng nhập sai. Thử lại sau vài phút."
+        else:
+            u = request.form.get("username", "").strip()
+            p = request.form.get("password", "")
+            if u == ADMIN_USER and verify_admin_password(p):
+                session.permanent = True
+                session["admin_logged_in"] = True
+                _login_clear(ip)
+                return redirect(url_for("admin_panel"))
+            _login_record_fail(ip)
+            error = "Sai tài khoản hoặc mật khẩu."
     return render_template_string(LOGIN_HTML, error=error)
+
 
 @app.route("/logout")
 def logout():
     session.clear()
     return redirect(url_for("login"))
+
 
 @app.route("/")
 @app.route("/admin")
@@ -926,11 +1270,45 @@ def admin_panel():
         return redirect(url_for("login"))
     return render_template_string(ADMIN_HTML, admin_user=ADMIN_USER)
 
+
+# --------------------------------------------------------------------------- #
+# Routes - admin API
+# --------------------------------------------------------------------------- #
+
+
 @app.route("/api/admin/keys")
 def api_admin_keys():
     if not is_admin():
         return jsonify({"ok": False}), 401
     return jsonify(load_db())
+
+
+@app.route("/api/admin/export")
+def api_admin_export():
+    if not is_admin():
+        return jsonify({"ok": False}), 401
+    fmt = request.args.get("format", "csv").lower()
+    db = load_db()
+    keys = list(db["keys"].values())
+
+    if fmt == "json":
+        payload = json.dumps(keys, ensure_ascii=False, indent=2)
+        return Response(payload, mimetype="application/json; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="quasar_keys.json"'})
+
+    buf = io.StringIO()
+    buf.write("\ufeff")  # BOM để Excel hiển thị tiếng Việt đúng
+    w = csv.writer(buf)
+    w.writerow(["key", "duration_type", "mode", "locked", "created_at",
+                "expires_at", "bound_hwid", "active_hwid", "last_seen", "note"])
+    for k in keys:
+        w.writerow([k.get("key"), k.get("duration_type"), k.get("mode"),
+                    int(bool(k.get("locked"))), k.get("created_at"), k.get("expires_at"),
+                    k.get("bound_hwid") or "", k.get("active_hwid") or "",
+                    k.get("last_seen"), k.get("note") or ""])
+    return Response(buf.getvalue(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="quasar_keys.csv"'})
+
 
 @app.route("/api/admin/create", methods=["POST"])
 def api_admin_create():
@@ -944,34 +1322,40 @@ def api_admin_create():
     if mode not in ("single_hwid", "multi_single_online"):
         mode = "single_hwid"
     note = str(body.get("note", ""))[:120]
-    count = max(1, min(50, int(body.get("count", 1))))
+    try:
+        count = int(body.get("count", 1))
+    except (TypeError, ValueError):
+        count = 1
+    count = max(1, min(50, count))
 
     now = time.time()
     sec = DURATION_MAP[dur]
     exp = None if sec is None else (now + sec)
-
-    db = load_db()
     created = []
-    for _ in range(count):
-        code = generate_key_code()
-        while code in db["keys"]:
+
+    def handler(db):
+        for _ in range(count):
             code = generate_key_code()
-        db["keys"][code] = {
-            "key": code,
-            "duration_type": dur,
-            "mode": mode,
-            "locked": False,
-            "created_at": now,
-            "expires_at": exp,
-            "bound_hwid": None,
-            "active_hwid": None,
-            "active_session": None,
-            "last_seen": None,
-            "note": note,
-        }
-        created.append(code)
-    save_db(db)
+            while code in db["keys"]:
+                code = generate_key_code()
+            db["keys"][code] = {
+                "key": code,
+                "duration_type": dur,
+                "mode": mode,
+                "locked": False,
+                "created_at": now,
+                "expires_at": exp,
+                "bound_hwid": None,
+                "active_hwid": None,
+                "active_session": None,
+                "last_seen": None,
+                "note": note,
+            }
+            created.append(code)
+
+    _mutate_db(handler)
     return jsonify({"ok": True, "created": created})
+
 
 @app.route("/api/admin/extend", methods=["POST"])
 def api_admin_extend():
@@ -983,23 +1367,26 @@ def api_admin_extend():
     if dur not in DURATION_MAP:
         return jsonify({"ok": False, "msg": "Gói không hợp lệ"}), 400
 
-    db = load_db()
-    item = db["keys"].get(key)
-    if not item:
+    def handler(db):
+        item = db["keys"].get(key)
+        if not item:
+            return None
+        now = time.time()
+        sec = DURATION_MAP[dur]
+        if sec is None:
+            item["duration_type"] = "perm"
+            item["expires_at"] = None
+        else:
+            base = item["expires_at"] if (item["expires_at"] and item["expires_at"] > now) else now
+            item["expires_at"] = base + sec
+            item["duration_type"] = dur
+        return True
+
+    ok = _mutate_db(handler)
+    if ok is None:
         return jsonify({"ok": False, "msg": "Không tìm thấy key"}), 404
-
-    now = time.time()
-    sec = DURATION_MAP[dur]
-    if sec is None:
-        item["duration_type"] = "perm"
-        item["expires_at"] = None
-    else:
-        base = item["expires_at"] if (item["expires_at"] and item["expires_at"] > now) else now
-        item["expires_at"] = base + sec
-        item["duration_type"] = dur
-
-    save_db(db)
     return jsonify({"ok": True})
+
 
 @app.route("/api/admin/toggle_lock", methods=["POST"])
 def api_admin_toggle_lock():
@@ -1007,13 +1394,20 @@ def api_admin_toggle_lock():
         return jsonify({"ok": False}), 401
     body = request.get_json(force=True, silent=True) or {}
     key = str(body.get("key", "")).strip()
-    db = load_db()
-    item = db["keys"].get(key)
-    if not item:
-        return jsonify({"ok": False}), 404
-    item["locked"] = not bool(item.get("locked", False))
-    save_db(db)
-    return jsonify({"ok": True, "locked": item["locked"]})
+    state = {}
+
+    def handler(db):
+        item = db["keys"].get(key)
+        if not item:
+            return False
+        item["locked"] = not bool(item.get("locked", False))
+        state["locked"] = item["locked"]
+        return True
+
+    if not _mutate_db(handler):
+        return jsonify({"ok": False, "msg": "Không tìm thấy key"}), 404
+    return jsonify({"ok": True, "locked": state.get("locked")})
+
 
 @app.route("/api/admin/reset_bind", methods=["POST"])
 def api_admin_reset_bind():
@@ -1021,15 +1415,20 @@ def api_admin_reset_bind():
         return jsonify({"ok": False}), 401
     body = request.get_json(force=True, silent=True) or {}
     key = str(body.get("key", "")).strip()
-    db = load_db()
-    item = db["keys"].get(key)
-    if not item:
-        return jsonify({"ok": False}), 404
-    item["bound_hwid"] = None
-    item["active_hwid"] = None
-    item["active_session"] = None
-    save_db(db)
+
+    def handler(db):
+        item = db["keys"].get(key)
+        if not item:
+            return False
+        item["bound_hwid"] = None
+        item["active_hwid"] = None
+        item["active_session"] = None
+        return True
+
+    if not _mutate_db(handler):
+        return jsonify({"ok": False, "msg": "Không tìm thấy key"}), 404
     return jsonify({"ok": True})
+
 
 @app.route("/api/admin/delete", methods=["POST"])
 def api_admin_delete():
@@ -1037,11 +1436,33 @@ def api_admin_delete():
         return jsonify({"ok": False}), 401
     body = request.get_json(force=True, silent=True) or {}
     key = str(body.get("key", "")).strip()
-    db = load_db()
-    if key in db["keys"]:
-        del db["keys"][key]
-        save_db(db)
+
+    def handler(db):
+        db["keys"].pop(key, None)
+        return True
+
+    _mutate_db(handler)
     return jsonify({"ok": True})
+
+
+@app.route("/api/admin/purge_expired", methods=["POST"])
+def api_admin_purge_expired():
+    if not is_admin():
+        return jsonify({"ok": False}), 401
+    removed = []
+
+    def handler(db):
+        now = time.time()
+        for code, item in list(db["keys"].items()):
+            exp = item.get("expires_at")
+            if exp is not None and now >= float(exp):
+                removed.append(code)
+                del db["keys"][code]
+        return len(removed)
+
+    n = _mutate_db(handler)
+    return jsonify({"ok": True, "removed": n})
+
 
 @app.route("/api/admin/change_password", methods=["POST"])
 def api_admin_change_password():
@@ -1059,6 +1480,12 @@ def api_admin_change_password():
     _save_admin_hash(generate_password_hash(new))
     return jsonify({"ok": True})
 
+
+# --------------------------------------------------------------------------- #
+# Routes - client verify / heartbeat
+# --------------------------------------------------------------------------- #
+
+
 def _check_key_validity(item, now):
     if not item:
         return False, "Key không tồn tại."
@@ -1069,6 +1496,7 @@ def _check_key_validity(item, now):
         return False, "Key đã hết hạn."
     return True, "OK"
 
+
 def _coerce_val(cur, val_str):
     if isinstance(cur, bool):
         return str(val_str).lower() in ("true", "1", "yes", "on")
@@ -1077,6 +1505,7 @@ def _coerce_val(cur, val_str):
     if isinstance(cur, float):
         return float(val_str)
     return str(val_str)
+
 
 @app.route("/api/verify", methods=["POST"])
 def api_verify():
@@ -1087,69 +1516,81 @@ def api_verify():
         return jsonify({"ok": False, "msg": "Thiếu key hoặc HWID."})
 
     now = time.time()
-    db = load_db()
-    item = db["keys"].get(key)
-    ok, msg = _check_key_validity(item, now)
-    if not ok:
-        return jsonify({"ok": False, "msg": msg})
+    mode_hint = {}
 
-    mode = item.get("mode", "single_hwid")
-    if mode == "single_hwid":
-        bound = item.get("bound_hwid")
-        if bound and bound != hwid:
-            return jsonify({"ok": False, "msg": "Key đã khóa cứng cho thiết bị khác."})
-        item["bound_hwid"] = hwid
-        item["active_hwid"] = hwid
-    else:
-        item["active_hwid"] = hwid
+    def handler(db):
+        item = db["keys"].get(key)
+        ok, msg = _check_key_validity(item, now)
+        if not ok:
+            mode_hint["msg"] = msg
+            return None
+        mode = item.get("mode", "single_hwid")
+        if mode == "single_hwid":
+            bound = item.get("bound_hwid")
+            if bound and bound != hwid:
+                mode_hint["msg"] = "Key đã khóa cứng cho thiết bị khác."
+                return None
+            item["bound_hwid"] = hwid
+            item["active_hwid"] = hwid
+        else:
+            item["active_hwid"] = hwid
 
-    new_session = str(uuid.uuid4())
-    item["active_session"] = new_session
-    item["last_seen"] = now
+        new_session = str(uuid.uuid4())
+        item["active_session"] = new_session
+        item["last_seen"] = now
 
-    sid = str(body.get("remote_sid", "")).strip() or uuid.uuid4().hex[:10]
-    tok = str(body.get("remote_tok", "")).strip() or secrets.token_urlsafe(12)
-    incoming_cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
+        sid = str(body.get("remote_sid", "")).strip() or uuid.uuid4().hex[:10]
+        tok = str(body.get("remote_tok", "")).strip() or secrets.token_urlsafe(12)
+        incoming_cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
 
-    rem_entry = db["remotes"].get(sid)
-    if not rem_entry:
-        cfg_merged = DEFAULT_REMOTE_CFG.copy()
-        for k, v in incoming_cfg.items():
-            if k in cfg_merged:
-                cfg_merged[k] = v
-        db["remotes"][sid] = {
-            "sid": sid,
-            "tok": tok,
-            "key": key,
-            "hwid": hwid,
-            "updated_at": now,
-            "config": cfg_merged,
-        }
-    else:
-        rem_entry["tok"] = tok
-        rem_entry["key"] = key
-        rem_entry["hwid"] = hwid
-        rem_entry["updated_at"] = now
-        if incoming_cfg:
+        rem_entry = db["remotes"].get(sid)
+        if not rem_entry:
+            cfg_merged = DEFAULT_REMOTE_CFG.copy()
             for k, v in incoming_cfg.items():
-                if k in rem_entry["config"]:
-                    rem_entry["config"][k] = v
+                if k in cfg_merged:
+                    cfg_merged[k] = v
+            db["remotes"][sid] = {
+                "sid": sid,
+                "tok": tok,
+                "key": key,
+                "hwid": hwid,
+                "updated_at": now,
+                "config": cfg_merged,
+            }
+        else:
+            rem_entry["tok"] = tok
+            rem_entry["key"] = key
+            rem_entry["hwid"] = hwid
+            rem_entry["updated_at"] = now
+            if incoming_cfg:
+                for k, v in incoming_cfg.items():
+                    if k in rem_entry["config"]:
+                        rem_entry["config"][k] = v
 
-    save_db(db)
+        mode_hint.update({"item": item, "sid": sid, "tok": tok,
+                          "mode": mode, "session": new_session})
+        return True
 
+    res = _mutate_db(handler)
+    if res is None:
+        return jsonify({"ok": False, "msg": mode_hint.get("msg", "Xác thực thất bại.")})
+
+    item, sid = mode_hint["item"], mode_hint["sid"]
     exp = item.get("expires_at")
     rem = None if exp is None else max(0.0, float(exp) - now)
+    db = load_db()
     return jsonify({
         "ok": True,
         "msg": "Xác thực thành công.",
-        "session_token": new_session,
+        "session_token": mode_hint["session"],
         "expires_at": exp,
         "remaining_seconds": rem,
-        "mode": mode,
+        "mode": mode_hint["mode"],
         "remote_sid": sid,
-        "remote_tok": tok,
+        "remote_tok": mode_hint["tok"],
         "config": db["remotes"][sid]["config"],
     })
+
 
 @app.route("/api/heartbeat", methods=["POST"])
 def api_heartbeat():
@@ -1159,44 +1600,59 @@ def api_heartbeat():
     sess = str(body.get("session_token", "")).strip()
 
     now = time.time()
-    db = load_db()
-    item = db["keys"].get(key)
-    ok, msg = _check_key_validity(item, now)
-    if not ok:
-        return jsonify({"ok": False, "msg": msg})
+    out = {}
 
-    mode = item.get("mode", "single_hwid")
-    if mode == "single_hwid":
-        if item.get("bound_hwid") and item.get("bound_hwid") != hwid:
-            return jsonify({"ok": False, "msg": "Sai thiết bị HWID."})
-    else:
-        if item.get("active_session") and item.get("active_session") != sess:
-            return jsonify({"ok": False, "kicked": True, "msg": "Tài khoản đã đăng nhập trên thiết bị khác."})
+    def handler(db):
+        item = db["keys"].get(key)
+        ok, msg = _check_key_validity(item, now)
+        if not ok:
+            out["msg"] = msg
+            return None
+        mode = item.get("mode", "single_hwid")
+        if mode == "single_hwid":
+            if item.get("bound_hwid") and item.get("bound_hwid") != hwid:
+                out["msg"] = "Sai thiết bị HWID."
+                return None
+        else:
+            if item.get("active_session") and item.get("active_session") != sess:
+                out["msg"] = "Tài khoản đã đăng nhập trên thiết bị khác."
+                out["kicked"] = True
+                return None
 
-    item["last_seen"] = now
+        item["last_seen"] = now
+        sid = str(body.get("remote_sid", "")).strip()
+        incoming_cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
+        remote_cfg_out = None
+        if sid and sid in db["remotes"]:
+            rem_entry = db["remotes"][sid]
+            if incoming_cfg:
+                for k, v in incoming_cfg.items():
+                    if k in rem_entry["config"]:
+                        rem_entry["config"][k] = v
+                rem_entry["updated_at"] = now
+            remote_cfg_out = rem_entry["config"]
+        out["config"] = remote_cfg_out
+        out["expires_at"] = item.get("expires_at")
+        return True
 
-    sid = str(body.get("remote_sid", "")).strip()
-    incoming_cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
-    remote_cfg_out = None
-    if sid and sid in db["remotes"]:
-        rem_entry = db["remotes"][sid]
-        if incoming_cfg:
-            for k, v in incoming_cfg.items():
-                if k in rem_entry["config"]:
-                    rem_entry["config"][k] = v
-            rem_entry["updated_at"] = now
-        remote_cfg_out = rem_entry["config"]
-
-    save_db(db)
-
-    exp = item.get("expires_at")
+    res = _mutate_db(handler)
+    if res is None:
+        return jsonify({"ok": False, "msg": out.get("msg", "Heartbeat thất bại."),
+                        "kicked": out.get("kicked", False)})
+    exp = out.get("expires_at")
     rem = None if exp is None else max(0.0, float(exp) - now)
     return jsonify({
         "ok": True,
         "expires_at": exp,
         "remaining_seconds": rem,
-        "config": remote_cfg_out,
+        "config": out.get("config"),
     })
+
+
+# --------------------------------------------------------------------------- #
+# Routes - remote config page / API
+# --------------------------------------------------------------------------- #
+
 
 @app.route("/remote")
 def remote_page():
@@ -1205,49 +1661,87 @@ def remote_page():
     db = load_db()
     rem = db["remotes"].get(sid)
     if not rem or rem.get("tok") != tok:
-        return "<h3>QR không hợp lệ.</h3>", 403
+        return "<h3 style='font-family:sans-serif;color:#f0524f;padding:20px'>QR không hợp lệ.</h3>", 403
     key_item = db["keys"].get(rem.get("key", ""))
     ok, _ = _check_key_validity(key_item, time.time())
     if not ok:
-        return "<h3>Key đã hết hạn hoặc bị khóa.</h3>", 403
+        return "<h3 style='font-family:sans-serif;color:#e0a030;padding:20px'>Key đã hết hạn hoặc bị khóa.</h3>", 403
     return render_template_string(REMOTE_HTML, sid=sid, tok=tok)
+
+
+def _auth_remote(db):
+    sid = request.args.get("sid", "").strip()
+    tok = request.args.get("tok", "").strip()
+    rem = db["remotes"].get(sid)
+    if not rem or rem.get("tok") != tok:
+        return None, None
+    key_item = db["keys"].get(rem.get("key", ""))
+    ok, _ = _check_key_validity(key_item, time.time())
+    if not ok:
+        return None, None
+    return rem, key_item
+
 
 @app.route("/api/remote/get")
 def api_remote_get():
-    sid = request.args.get("sid", "").strip()
-    tok = request.args.get("tok", "").strip()
     db = load_db()
-    rem = db["remotes"].get(sid)
-    if not rem or rem.get("tok") != tok:
+    rem, key_item = _auth_remote(db)
+    if not rem:
         return jsonify({"ok": False}), 403
-    key_item = db["keys"].get(rem.get("key", ""))
-    ok, _ = _check_key_validity(key_item, time.time())
-    if not ok:
-        return jsonify({"ok": False}), 403
-    return jsonify({"ok": True, "config": rem.get("config", DEFAULT_REMOTE_CFG)})
+    exp = key_item.get("expires_at")
+    now_t = time.time()
+    rem_sec = None if exp is None else max(0.0, float(exp) - now_t)
+    return jsonify({"ok": True, "config": rem.get("config", DEFAULT_REMOTE_CFG),
+                    "remaining_seconds": rem_sec})
+
 
 @app.route("/api/remote/set")
 def api_remote_set():
-    sid = request.args.get("sid", "").strip()
-    tok = request.args.get("tok", "").strip()
     key_param = request.args.get("key", "").strip()
     val_str = request.args.get("val", "")
-    db = load_db()
-    rem = db["remotes"].get(sid)
-    if not rem or rem.get("tok") != tok:
-        return jsonify({"ok": False}), 403
-    key_item = db["keys"].get(rem.get("key", ""))
-    ok, _ = _check_key_validity(key_item, time.time())
-    if not ok:
-        return jsonify({"ok": False}), 403
 
-    cfg = rem.setdefault("config", DEFAULT_REMOTE_CFG.copy())
-    if key_param in cfg:
-        cfg[key_param] = _coerce_val(cfg[key_param], val_str)
-        rem["updated_at"] = time.time()
-        save_db(db)
+    def handler(db):
+        rem, _ = _auth_remote(db)
+        if not rem:
+            return None
+        cfg = rem.setdefault("config", DEFAULT_REMOTE_CFG.copy())
+        if key_param in cfg:
+            cfg[key_param] = _coerce_val(cfg[key_param], val_str)
+            rem["updated_at"] = time.time()
+        return cfg
+
+    cfg = _mutate_db(handler)
+    if cfg is None:
+        return jsonify({"ok": False}), 403
     return jsonify({"ok": True, "config": cfg})
 
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
 
+@app.route("/api/remote/reset")
+def api_remote_reset():
+    def handler(db):
+        rem, _ = _auth_remote(db)
+        if not rem:
+            return None
+        rem["config"] = DEFAULT_REMOTE_CFG.copy()
+        rem["updated_at"] = time.time()
+        return rem["config"]
+
+    cfg = _mutate_db(handler)
+    if cfg is None:
+        return jsonify({"ok": False}), 403
+    return jsonify({"ok": True, "config": cfg})
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+
+if __name__ == "__main__":
+    if not os.environ.get("ADMIN_PASS"):
+        logger.warning("⚠ Đang dùng mật khẩu admin MẶC ĐỊNH — hãy đặt biến môi trường ADMIN_PASS trước khi deploy!")
+    if not _use_pg():
+        logger.info("Lưu trữ file JSON: %s (đặt DATABASE_URL để dùng PostgreSQL)", DB_FILE)
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", "5000"))
+    logger.info("QUASAR Key Server chạy tại http://%s:%s", host, port)
+    app.run(host=host, port=port, debug=False)

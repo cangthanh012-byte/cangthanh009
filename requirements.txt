@@ -1,3 +1,20 @@
-Flask>=3.0,<4
-gunicorn>=22.0
-psycopg2-binary>=2.9.9
+# QUASAR Key Server - dependencies
+# Cài đặt:  pip install -r requirements.txt
+
+Flask>=3.0,<4.0
+Werkzeug>=3.0
+
+# Driver PostgreSQL (CHỈ cần khi đặt biến DATABASE_URL;
+# mặc định server lưu file keys_db.json nên không bắt buộc gói này)
+psycopg2-binary>=2.9
+
+# ---------------------------------------------------------------------------
+# Tùy chọn cho production (thay cho app.run dev server):
+#   pip install gunicorn
+#   gunicorn -w 2 -b 0.0.0.0:5000 key_server_3:app
+# Ví dụ biến môi trường:
+#   SECRET_KEY=<chuỗi_ngẫu_nhiên_dài>
+#   ADMIN_USER=cang2008
+#   ADMIN_PASS=<mật_khẩu_mạnh>
+#   DATABASE_URL=postgresql://user:pass@host:5432/dbname
+#   PORT=5000
