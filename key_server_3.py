@@ -3,8 +3,10 @@
 QUASAR Key Server - bản nâng cấp
 --------------------------------
 - Quản lý key: tạo, gia hạn, khóa/mở khóa, reset HWID, xóa, xuất CSV/JSON, dọn key hết hạn
+- Sinh đơn hàng khách hàng (mã đơn, người mua, ngày mua) và copy nhanh
 - Xác thực HWID + heartbeat cho client (single HWID / đa thiết bị 1 online)
 - Trang Remote config cho thiết bị phụ (aim settings)
+- Prefix key mặc định: SISEN-XXXX-XXXX
 
 Chạy:
     pip install -r requirements.txt
@@ -85,7 +87,7 @@ app.config.update(
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
 DB_FILE = "keys_db.json"
-DB_LOCK = threading.Lock()      # khóa I/O storage dưới (PG conn / file)
+DB_LOCK = threading.Lock()       # khóa I/O storage dưới (PG conn / file)
 STATE_LOCK = threading.RLock()  # khóa đọc-sửa-ghi toàn bộ state, tránh mất dữ liệu khi đồng thời
 
 ADMIN_USER = os.environ.get("ADMIN_USER", "cang2008")
@@ -304,9 +306,17 @@ def verify_admin_password(pw):
     return secrets.compare_digest(pw.encode("utf-8"), ADMIN_PASS.encode("utf-8"))
 
 
-def generate_key_code(prefix="QUASAR"):
+def generate_key_code(prefix="SISEN"):
     raw = secrets.token_hex(4).upper()
     return f"{prefix}-{raw[:4]}-{raw[4:]}"
+
+
+def generate_order_code(db):
+    """Mã đơn tự động: DH-XXXXXX, đảm bảo không trùng trong dữ liệu hiện tại."""
+    while True:
+        oc = "DH-" + secrets.token_hex(3).upper()
+        if not any(k.get("order_code") == oc for k in db["keys"].values()):
+            return oc
 
 
 # --------------------------------------------------------------------------- #
@@ -393,7 +403,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 <title>QUASAR Key Admin Panel</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2319e3b1'/%3E%3Cpath d='M10 16l4 4 8-9' stroke='%230b0f14' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
-:root{--bg:#0b0f14;--surface:#121821;--surface2:#171e29;--border:#243042;--text:#e6edf3;--muted:#8b98a9;--accent:#19e3b1;--blue:#3b82f6;--danger:#f0524f;--warn:#e0a030;--ok:#3fb950;--mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
+:root{--bg:#0b0f14;--surface:#121821;--surface2:#171e29;--border:#243042;--text:#e6edf3;--muted:#8b98a9;--accent:#19e3b1;--blue:#3b82f6;--purple:#a78bfa;--danger:#f0524f;--warn:#e0a030;--ok:#3fb950;--mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.45}
@@ -406,7 +416,7 @@ section{scroll-margin-top:84px;margin-top:22px}
 .brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:.1em;white-space:nowrap}
 .brand i{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#0fb98f);display:grid;place-items:center;box-shadow:0 6px 18px rgba(25,227,177,.25)}
 .brand span{color:var(--accent)}
-nav{display:flex;gap:4px;flex:1}
+nav{display:flex;gap:4px;flex:1;flex-wrap:wrap}
 nav a{color:var(--muted);text-decoration:none;padding:7px 12px;border-radius:8px;font-weight:600;font-size:13px;transition:.15s}
 nav a:hover{color:var(--text);background:var(--surface2)}
 nav a.on{color:var(--accent);background:rgba(25,227,177,.1)}
@@ -418,18 +428,18 @@ nav a.on{color:var(--accent);background:rgba(25,227,177,.1)}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px}
 .card h3{margin:0 0 14px;font-size:15px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .card h3 small{color:var(--muted);font-weight:500;font-size:12px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-top:22px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:22px}
 .stat{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px;cursor:pointer;transition:.15s;text-align:left;color:inherit;font:inherit;position:relative;overflow:hidden}
 .stat:hover{border-color:#34445c;transform:translateY(-1px)}
 .stat .n{font-size:28px;font-weight:800;line-height:1.1}
 .stat .l{color:var(--muted);font-size:12px;margin-top:4px}
 .stat .ico{position:absolute;right:12px;top:12px;opacity:.5}
-.stat.s-ok .n{color:var(--ok)}.stat.s-exp .n{color:var(--warn)}.stat.s-lock .n{color:var(--danger)}.stat.s-all .n{color:var(--accent)}.stat.s-online .n{color:var(--blue)}
+.stat.s-ok .n{color:var(--ok)}.stat.s-exp .n{color:var(--warn)}.stat.s-lock .n{color:var(--danger)}.stat.s-all .n{color:var(--accent)}.stat.s-online .n{color:var(--blue)}.stat.s-orders .n{color:var(--purple)}
 /* form */
-.form{display:grid;grid-template-columns:1fr 1.5fr 1.6fr 100px auto;gap:12px;align-items:end}
+.form{display:grid;grid-template-columns:1fr 1.3fr 1.2fr 1fr 1fr 84px auto;gap:12px;align-items:end}
 .f label{display:block;color:var(--muted);font-size:12px;margin-bottom:6px;font-weight:600}
 select,input,button{font:inherit;font-size:13px}
-select,input[type=text],input[type=number],input[type=search]{width:100%;padding:9px 11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;outline:none;transition:border-color .15s,box-shadow .15s}
+select,input[type=text],input[type=number],input[type=search],input[type=password]{width:100%;padding:9px 11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;outline:none;transition:border-color .15s,box-shadow .15s}
 select:focus,input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(25,227,177,.14)}
 button{cursor:pointer;border:1px solid var(--border);background:var(--surface2);color:var(--text);padding:8px 13px;border-radius:9px;font-weight:600;transition:filter .15s,background .15s}
 button:hover{filter:brightness(1.15)}
@@ -439,14 +449,19 @@ button:disabled{opacity:.5;cursor:wait}
 .btn-red{background:rgba(240,82,79,.14);border-color:rgba(240,82,79,.5);color:#ff8a87}
 .btn-warn{background:rgba(224,160,48,.14);border-color:rgba(224,160,48,.5);color:#f0b84a}
 .ghost{background:transparent;color:var(--muted)}
-/* result */
+/* result / order preview */
 .result{display:none;margin-top:16px;border:1px solid rgba(25,227,177,.4);background:rgba(25,227,177,.06);border-radius:12px;padding:14px}
 .result.show{display:block;animation:pop .25s ease}
 .result .hd{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
 .result .hd b{color:var(--accent)}
-.result .btns{display:flex;gap:8px}
-.rlist{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:8px;max-height:260px;overflow:auto}
-.ritem{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg);border:1px solid var(--border);border-radius:9px;padding:7px 8px 7px 12px}
+.result .btns{display:flex;gap:8px;flex-wrap:wrap}
+.rlist{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px;max-height:360px;overflow:auto}
+.ord-item{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.ord-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.ord-btns{display:flex;gap:6px;flex-wrap:wrap}
+.ord-btns button{padding:5px 10px;font-size:12px}
+.ord-pre{margin:0;background:#0d141c;border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-family:var(--mono);font-size:11.5px;color:var(--muted);white-space:pre-wrap;word-break:break-all;line-height:1.65}
+.oc{color:var(--purple) !important}
 @keyframes pop{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 /* toolbar + search */
 .toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
@@ -499,13 +514,36 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
 #toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:60}
 .toast{background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--accent);padding:10px 14px;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.5);animation:pop .2s ease}
 .toast.err{border-left-color:var(--danger)}
-.pwform{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:12px;align-items:end}
-.hint{color:var(--muted);font-size:12px;margin-top:10px}
-@media(max-width:980px){.pwform{grid-template-columns:1fr 1fr}.form{grid-template-columns:1fr 1fr}.form .f.wide{grid-column:1/-1}nav{display:none}.user span{display:none}}
+/* đổi mật khẩu */
+.pw-head{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.pw-head .pic{width:38px;height:38px;border-radius:11px;background:rgba(167,139,250,.14);border:1px solid rgba(167,139,250,.3);display:grid;place-items:center;color:var(--purple)}
+.pw-head .t{font-size:15px;font-weight:700}
+.pw-head .t small{display:block;color:var(--muted);font-weight:500;font-size:12px;margin-top:2px}
+.pw-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+.pw-field label{display:block;color:var(--muted);font-size:12px;margin-bottom:6px;font-weight:600}
+.pwfield{position:relative}
+.pwfield input{padding-right:38px}
+.pw-eye{position:absolute;right:5px;top:50%;transform:translateY(-50%);background:transparent;border:0;color:var(--muted);padding:6px;cursor:pointer;display:inline-flex}
+.pw-eye:hover,.pw-eye.on{color:var(--accent)}
+.strength{display:flex;align-items:center;gap:8px;margin-top:7px}
+.strength .bar{flex:1;height:5px;background:var(--bg);border:1px solid var(--border);border-radius:99px;overflow:hidden}
+.strength .bar i{display:block;height:100%;width:0;border-radius:99px;transition:width .25s,background .25s}
+.strength .bar i.b1{background:var(--danger)}.strength .bar i.b2{background:var(--warn)}.strength .bar i.b3{background:#e0c34a}.strength .bar i.b4{background:var(--ok)}
+#pw-strength-text{font-size:11px;color:var(--muted);min-width:44px;text-align:right}
+.match{font-size:12px;margin-top:6px;min-height:15px}
+.match.ok{color:var(--ok)}.match.bad{color:var(--danger)}
+.pw-rules{list-style:none;margin:12px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:6px 18px}
+.pw-rules li{font-size:12px;color:var(--muted);padding-left:18px;position:relative}
+.pw-rules li::before{content:"○";position:absolute;left:0;color:var(--muted)}
+.pw-rules li.ok{color:var(--ok)}
+.pw-rules li.ok::before{content:"✓";color:var(--ok)}
+.pw-actions{margin-top:16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.pw-actions button{padding:11px 20px;display:inline-flex;align-items:center;gap:8px}
+@media(max-width:980px){.form{grid-template-columns:1fr 1fr}.form .f.wide{grid-column:1/-1}nav{display:none}.user span{display:none}.pw-grid{grid-template-columns:1fr 1fr}}
 @media(max-width:760px){
- .pwform{grid-template-columns:1fr}
  .wrap{padding:0 12px 50px}.topbar .in{padding:10px 12px}
  .form{grid-template-columns:1fr}
+ .pw-grid{grid-template-columns:1fr}
  .count{margin-left:0;width:100%}
  .tw{border:0}table,tbody,tr,td{display:block}thead{display:none}
  tr{background:var(--surface2);border:1px solid var(--border);border-radius:12px;margin-bottom:10px;padding:6px 4px}
@@ -522,6 +560,7 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
     <a href="#overview" class="on">Tổng quan</a>
     <a href="#create">Tạo key</a>
     <a href="#keys">Danh sách key</a>
+    <a href="#orders">Đơn hàng</a>
     <a href="#account">Đổi mật khẩu</a>
   </nav>
   <div class="user"><span>Admin: <b>{{ admin_user }}</b></span><a class="logout" href="{{ url_for('logout') }}">Đăng xuất</a></div>
@@ -534,12 +573,13 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
       <button class="stat s-ok" data-f="active"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg><div class="n" id="st-active">0</div><div class="l">Đang hoạt động</div></button>
       <button class="stat s-exp" data-f="expired"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><div class="n" id="st-expired">0</div><div class="l">Hết hạn</div></button>
       <button class="stat s-lock" data-f="locked"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><div class="n" id="st-locked">0</div><div class="l">Đã khóa</div></button>
-      <div class="stat s-online"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01"/><circle cx="12" cy="22" r=".5" fill="currentColor"/></svg><div class="n" id="st-online">0</div><div class="l">Đang online (60s)</div></div>
+      <div class="stat s-online"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/></svg><div class="n" id="st-online">0</div><div class="l">Đang online (60s)</div></div>
+      <div class="stat s-orders" id="card-orders"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2h12v20l-3.5-2-2.5 2-2.5-2L6 22z"/><path d="M9 8h6M9 12h6"/></svg><div class="n" id="st-orders">0</div><div class="l">Đơn hàng</div></div>
     </div>
   </section>
 
   <section id="create" class="card">
-    <h3>Tạo key mới <small>Chọn gói, chế độ rồi bấm Tạo key</small></h3>
+    <h3>Tạo key mới <small>Nhập người mua / mã đơn để sinh đơn hàng copy nhanh</small></h3>
     <div class="form">
       <div class="f"><label for="dur">Thời hạn</label>
         <select id="dur">
@@ -553,15 +593,23 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
           <option value="single_hwid">Khóa cứng 1 HWID (1 thiết bị)</option>
           <option value="multi_single_online">Đa thiết bị (1 online - kick máy cũ)</option>
         </select></div>
+      <div class="f"><label for="buyer">Người mua</label>
+        <input id="buyer" type="text" maxlength="80" placeholder="Tên khách hàng"></div>
+      <div class="f"><label for="ocode">Mã đơn</label>
+        <input id="ocode" type="text" maxlength="40" placeholder="Tự tạo nếu để trống"></div>
       <div class="f"><label for="note">Ghi chú</label>
-        <input id="note" type="text" maxlength="120" placeholder="Tên khách / mã đơn..."></div>
-      <div class="f"><label for="count">Số lượng</label>
+        <input id="note" type="text" maxlength="120" placeholder="Ghi thêm (mã đơn cũ...)"></div>
+      <div class="f"><label for="count">SL</label>
         <input id="count" type="number" min="1" max="50" value="1"></div>
       <button class="btn-green" id="btn-create">+ Tạo key</button>
     </div>
     <div class="result" id="result">
-      <div class="hd"><span><b id="r-n">0</b> key vừa tạo</span>
-        <div class="btns"><button class="btn-blue" id="r-copyall">Sao chép tất cả</button><button class="ghost" id="r-close">Đóng</button></div></div>
+      <div class="hd"><span><b id="r-n">0</b> key / đơn hàng vừa tạo</span>
+        <div class="btns">
+          <button class="btn-blue" id="r-copyall">Sao chép tất cả key</button>
+          <button class="btn-green" id="r-copyorders">Sao chép tất cả đơn</button>
+          <button class="ghost" id="r-close">Đóng</button>
+        </div></div>
       <div class="rlist" id="r-list"></div>
     </div>
   </section>
@@ -571,7 +619,7 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
     <div class="toolbar">
       <div class="search" id="search">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-        <input id="q" type="search" placeholder="Tìm theo key, ghi chú, HWID..." autocomplete="off" spellcheck="false">
+        <input id="q" type="search" placeholder="Tìm theo key, mã đơn, người mua, HWID..." autocomplete="off" spellcheck="false">
         <button class="x" id="q-clear" title="Xóa tìm kiếm" type="button">✕</button>
         <div class="sugg" id="sugg"></div>
       </div>
@@ -590,22 +638,71 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
     <div class="tw">
       <table>
         <thead><tr>
-          <th>Key</th><th>Gói</th><th>Chế độ</th><th>Trạng thái</th><th>Hết hạn</th><th>HWID / Session</th><th>Ghi chú</th><th>Thao tác</th>
+          <th>Key</th><th>Gói</th><th>Chế độ</th><th>Trạng thái</th><th>Hết hạn</th><th>HWID / Session</th><th>Đơn / Ghi chú</th><th>Thao tác</th>
         </tr></thead>
         <tbody id="tbody"></tbody>
       </table>
     </div>
   </section>
 
-  <section id="account" class="card">
-    <h3>Đổi mật khẩu admin <small>Tài khoản: {{ admin_user }}</small></h3>
-    <div class="pwform">
-      <div class="f"><label for="pw-old">Mật khẩu hiện tại</label><input id="pw-old" type="password" autocomplete="current-password"></div>
-      <div class="f"><label for="pw-new">Mật khẩu mới</label><input id="pw-new" type="password" autocomplete="new-password" placeholder="Tối thiểu 8 ký tự"></div>
-      <div class="f"><label for="pw-new2">Nhập lại mật khẩu mới</label><input id="pw-new2" type="password" autocomplete="new-password"></div>
-      <button class="btn-green" id="btn-pw">Đổi mật khẩu</button>
+  <section id="orders" class="card">
+    <h3>Đơn hàng khách hàng <small id="order-count"></small></h3>
+    <div class="tw">
+      <table>
+        <thead><tr><th>Mã đơn</th><th>Key</th><th>Người mua</th><th>Ngày mua</th><th>Gói</th><th>Thao tác</th></tr></thead>
+        <tbody id="order-tbody"></tbody>
+      </table>
     </div>
-    <div class="hint"><label><input type="checkbox" id="pw-show" style="width:auto;margin-right:6px">Hiện mật khẩu</label></div>
+  </section>
+
+  <section id="account" class="card">
+    <div class="pw-head">
+      <div class="pic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15" r="1.6"/></svg></div>
+      <div class="t">Đổi mật khẩu admin<small>Tài khoản: {{ admin_user }} · Mật khẩu mới tối thiểu 8 ký tự</small></div>
+    </div>
+    <div class="pw-grid">
+      <div class="pw-field">
+        <label for="pw-old">Mật khẩu hiện tại</label>
+        <div class="pwfield">
+          <input id="pw-old" type="password" autocomplete="current-password">
+          <button type="button" class="pw-eye" data-for="pw-old" title="Hiện/ẩn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="pw-field">
+        <label for="pw-new">Mật khẩu mới</label>
+        <div class="pwfield">
+          <input id="pw-new" type="password" autocomplete="new-password" placeholder="Tối thiểu 8 ký tự">
+          <button type="button" class="pw-eye" data-for="pw-new" title="Hiện/ẩn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+        <div class="strength"><div class="bar"><i id="pw-bar"></i></div><span id="pw-strength-text"></span></div>
+      </div>
+      <div class="pw-field">
+        <label for="pw-new2">Nhập lại mật khẩu mới</label>
+        <div class="pwfield">
+          <input id="pw-new2" type="password" autocomplete="new-password">
+          <button type="button" class="pw-eye" data-for="pw-new2" title="Hiện/ẩn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+        <div class="match" id="pw-match"></div>
+      </div>
+    </div>
+    <ul class="pw-rules">
+      <li data-r="len">Tối thiểu 8 ký tự</li>
+      <li data-r="up">Có chữ hoa (A-Z)</li>
+      <li data-r="num">Có chữ số (0-9)</li>
+      <li data-r="sym">Có ký tự đặc biệt (!@#...)</li>
+    </ul>
+    <div class="pw-actions">
+      <button class="btn-green" id="btn-pw">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M20 6L9 17l-5-5"/></svg>
+        Đổi mật khẩu
+      </button>
+    </div>
   </section>
 </div>
 <div id="toasts"></div>
@@ -663,6 +760,20 @@ function statusOf(k,now){
 function isOnline(k,now){
   return !!(k.last_seen&&(now-k.last_seen<60)&&statusOf(k,now)==="active");
 }
+function orderText(k){
+  var lines=[
+    "=== ĐƠN HÀNG SISEN ===",
+    "Mã đơn: "+(k.order_code||"-"),
+    "Key: "+k.key,
+    "Người mua: "+(k.buyer||"-"),
+    "Ngày mua: "+fmtDate(k.created_at),
+    "Gói: "+(DUR_TEXT[k.duration_type]||k.duration_type),
+    "Chế độ: "+(MODE_TEXT[k.mode]||k.mode)
+  ];
+  if(k.expires_at)lines.push("Hết hạn: "+fmtDate(k.expires_at));
+  if(k.note)lines.push("Ghi chú: "+k.note);
+  return lines.join("\n");
+}
 function toast(msg,err){
   var t=document.createElement("div");t.className="toast"+(err?" err":"");t.textContent=msg;
   $("toasts").appendChild(t);setTimeout(function(){t.remove();},2600);
@@ -705,52 +816,86 @@ async function loadKeys(){
 }
 function matches(k,terms){
   if(!terms.length)return true;
-  var hay=fold([k.key,k.note,k.bound_hwid,k.active_hwid].join(" "));
+  var hay=fold([k.key,k.note,k.buyer,k.order_code,k.bound_hwid,k.active_hwid].join(" "));
   return terms.every(function(t){return hay.indexOf(t)>=0;});
 }
 function render(){
-  var now=Date.now()/1000,cnt={all:KEYS.length,active:0,expired:0,locked:0,online:0};
-  KEYS.forEach(function(k){cnt[statusOf(k,now)]++;if(isOnline(k,now))cnt.online++;});
+  var now=Date.now()/1000,cnt={all:KEYS.length,active:0,expired:0,locked:0,online:0,orders:0};
+  KEYS.forEach(function(k){
+    cnt[statusOf(k,now)]++;
+    if(isOnline(k,now))cnt.online++;
+    if(k.order_code||k.buyer)cnt.orders++;
+  });
   ["all","active","expired","locked"].forEach(function(s){$("st-"+s).textContent=cnt[s];});
   $("st-online").textContent=cnt.online;
-  $("sub-count").textContent="("+KEYS.length+" key · "+cnt.online+" online)";
+  $("st-orders").textContent=cnt.orders;
+  $("sub-count").textContent="("+KEYS.length+" key · "+cnt.online+" online · "+cnt.orders+" đơn)";
   var terms=fold(query).split(/\s+/).filter(Boolean);
   var list=KEYS.filter(function(k){return (filter==="all"||statusOf(k,now)===filter)&&matches(k,terms);});
   $("count-info").textContent="Hiển thị "+list.length+" / "+KEYS.length+" key";
   var tb=$("tbody");
   if(!list.length){
     tb.innerHTML='<tr><td colspan="8" class="empty">'+(KEYS.length?"Không có key nào khớp bộ lọc.":"Chưa có key nào. Hãy tạo key mới ở phía trên.")+"</td></tr>";
+  }else{
+    tb.innerHTML=list.map(function(k){
+      var st=statusOf(k,now),kk=esc(k.key),on=isOnline(k,now);
+      var badge=st==="locked"?'<span class="badge b-lock">Đã khóa</span>':st==="expired"?'<span class="badge b-exp">Hết hạn</span>':'<span class="badge b-ok">Hoạt động</span>';
+      var ext=extChoice[k.key]||"24h";
+      var opts=[["24h","+24H"],["7d","+7D"],["30d","+1M"],["perm","Vĩnh viễn"]].map(function(o){
+        return '<option value="'+o[0]+'"'+(o[0]===ext?" selected":"")+">"+o[1]+"</option>";
+      }).join("");
+      var sess=k.active_session?'<br>Session: '+esc(k.active_session.slice(0,8))+"...":"";
+      var noteHtml=(k.order_code?'<span class="oc">'+highlight(k.order_code,query)+'</span><br>':"")+
+        (k.buyer?highlight(k.buyer,query)+"<br>":"")+highlight(k.note||"",query);
+      return '<tr'+(fresh[k.key]?' class="fresh"':"")+'>'+
+        '<td data-label="Key"><div class="keycell"><code class="key">'+highlight(k.key,query)+'</code><button class="icon-btn" data-act="copy" data-key="'+kk+'" title="Sao chép key">'+COPY_SVG+'</button></div></td>'+
+        '<td data-label="Gói">'+esc(DUR_TEXT[k.duration_type]||k.duration_type)+'</td>'+
+        '<td data-label="Chế độ">'+esc(MODE_TEXT[k.mode]||k.mode)+'</td>'+
+        '<td data-label="Trạng thái">'+badge+'</td>'+
+        '<td data-label="Hết hạn"><div>'+esc(fmtDate(k.expires_at))+'</div><div class="sub">'+esc(remainText(k.expires_at,now))+'</div></td>'+
+        '<td data-label="HWID"><div class="hw"><span class="dot'+(on?' on':'')+'" title="'+(on?'Đang online':'Ngoại tuyến')+'"></span>'+
+        'HWID: '+(k.bound_hwid?highlight(k.bound_hwid,query):"Chưa gắn")+
+        '<br>Active: '+esc(k.active_hwid||"-")+
+        '<br>Last seen: '+esc(ago(k.last_seen))+sess+'</div></td>'+
+        '<td data-label="Đơn / Ghi chú"><div class="hw">'+noteHtml+'</div></td>'+
+        '<td data-label="Thao tác"><div class="acts">'+
+          '<select data-ext="'+kk+'">'+opts+'</select>'+
+          '<button class="btn-blue" data-act="extend" data-key="'+kk+'">Gia hạn</button>'+
+          '<button class="btn-warn" data-act="lock" data-key="'+kk+'">'+(k.locked?"Mở khóa":"Khóa")+'</button>'+
+          '<button class="btn-red" data-act="reset" data-key="'+kk+'">Reset HWID</button>'+
+          '<button class="btn-red" data-act="del" data-key="'+kk+'">Xóa</button>'+
+        '</div></td></tr>';
+    }).join("");
+  }
+  fresh={};
+  renderOrders();
+}
+
+function renderOrders(){
+  var list=KEYS.filter(function(k){return k.order_code||k.buyer;});
+  $("order-count").textContent="("+list.length+" đơn hàng)";
+  var tb=$("order-tbody");
+  if(!list.length){
+    tb.innerHTML='<tr><td colspan="6" class="empty">Chưa có đơn nào. Nhập <b>người mua</b> khi tạo key để sinh đơn hàng.</td></tr>';
     return;
   }
   tb.innerHTML=list.map(function(k){
-    var st=statusOf(k,now),kk=esc(k.key),on=isOnline(k,now);
-    var badge=st==="locked"?'<span class="badge b-lock">Đã khóa</span>':st==="expired"?'<span class="badge b-exp">Hết hạn</span>':'<span class="badge b-ok">Hoạt động</span>';
-    var ext=extChoice[k.key]||"24h";
-    var opts=[["24h","+24H"],["7d","+7D"],["30d","+1M"],["perm","Vĩnh viễn"]].map(function(o){
-      return '<option value="'+o[0]+'"'+(o[0]===ext?" selected":"")+">"+o[1]+"</option>";
-    }).join("");
-    var sess=k.active_session?'<br>Session: '+esc(k.active_session.slice(0,8))+"...":"";
-    return '<tr'+(fresh[k.key]?' class="fresh"':"")+'>'+
-      '<td data-label="Key"><div class="keycell"><code class="key">'+highlight(k.key,query)+'</code><button class="icon-btn" data-act="copy" data-key="'+kk+'" title="Sao chép key">'+COPY_SVG+'</button></div></td>'+
-      '<td data-label="Gói">'+esc(DUR_TEXT[k.duration_type]||k.duration_type)+'</td>'+
-      '<td data-label="Chế độ">'+esc(MODE_TEXT[k.mode]||k.mode)+'</td>'+
-      '<td data-label="Trạng thái">'+badge+'</td>'+
-      '<td data-label="Hết hạn"><div>'+esc(fmtDate(k.expires_at))+'</div><div class="sub">'+esc(remainText(k.expires_at,now))+'</div></td>'+
-      '<td data-label="HWID"><div class="hw"><span class="dot'+(on?' on':'')+'" title="'+(on?'Đang online':'Ngoại tuyến')+'"></span>'+
-      'HWID: '+(k.bound_hwid?highlight(k.bound_hwid,query):"Chưa gắn")+
-      '<br>Active: '+esc(k.active_hwid||"-")+
-      '<br>Last seen: '+esc(ago(k.last_seen))+sess+'</div></td>'+
-      '<td data-label="Ghi chú">'+highlight(k.note||"",query)+'</td>'+
-      '<td data-label="Thao tác"><div class="acts">'+
-        '<select data-ext="'+kk+'">'+opts+'</select>'+
-        '<button class="btn-blue" data-act="extend" data-key="'+kk+'">Gia hạn</button>'+
-        '<button class="btn-warn" data-act="lock" data-key="'+kk+'">'+(k.locked?"Mở khóa":"Khóa")+'</button>'+
-        '<button class="btn-red" data-act="reset" data-key="'+kk+'">Reset HWID</button>'+
-        '<button class="btn-red" data-act="del" data-key="'+kk+'">Xóa</button>'+
-      '</div></td></tr>';
+    return '<tr>'+
+      '<td><code class="key oc">'+esc(k.order_code||"-")+'</code></td>'+
+      '<td><code class="key">'+esc(k.key)+'</code></td>'+
+      '<td>'+esc(k.buyer||"-")+'</td>'+
+      '<td><div>'+esc(fmtDate(k.created_at))+'</div></td>'+
+      '<td>'+esc(DUR_TEXT[k.duration_type]||k.duration_type)+'</td>'+
+      '<td><button class="btn-blue" data-order="'+esc(k.key)+'">Copy đơn</button></td>'+
+    '</tr>';
   }).join("");
-  fresh={};
 }
+$("order-tbody").addEventListener("click",function(e){
+  var b=e.target.closest("button[data-order]");if(!b)return;
+  var k=KEYS.find(function(x){return x.key===b.getAttribute("data-order");});
+  if(k)doCopy(orderText(k),"đơn hàng");
+});
+$("card-orders").addEventListener("click",function(){$("orders").scrollIntoView();});
 
 /* ---------- actions ---------- */
 $("tbody").addEventListener("change",function(e){
@@ -777,26 +922,49 @@ async function createKeys(){
   var btn=$("btn-create"),n=parseInt($("count").value||"1",10);
   if(!(n>=1))n=1;if(n>50)n=50;$("count").value=n;
   btn.disabled=true;
-  var res=await api("/api/admin/create",{duration:$("dur").value,mode:$("mode").value,note:$("note").value.trim(),count:n});
+  var res=await api("/api/admin/create",{
+    duration:$("dur").value,
+    mode:$("mode").value,
+    buyer:$("buyer").value.trim(),
+    order_code:$("ocode").value.trim(),
+    note:$("note").value.trim(),
+    count:n
+  });
   btn.disabled=false;
   if(!res||!res.ok)return;
   lastCreated=res.created||[];
-  lastCreated.forEach(function(k){fresh[k]=1;});
+  lastCreated.forEach(function(k){fresh[k.key]=1;});
   showResult();
-  toast("Đã tạo "+lastCreated.length+" key");
+  toast("Đã tạo "+lastCreated.length+" key / đơn hàng");
   loadKeys();
 }
 function showResult(){
   $("r-n").textContent=lastCreated.length;
   $("r-list").innerHTML=lastCreated.map(function(k){
-    return '<div class="ritem"><code class="key">'+esc(k)+'</code><button class="btn-blue" data-copy="'+esc(k)+'">Sao chép</button></div>';
+    return '<div class="ord-item">'+
+      '<div class="ord-top"><code class="key">'+esc(k.key)+'</code>'+
+      '<div class="ord-btns">'+
+        '<button class="ghost" data-copy-key="'+esc(k.key)+'">Copy key</button>'+
+        '<button class="btn-green" data-copy-order="'+esc(k.key)+'">Copy đơn</button>'+
+      '</div></div>'+
+      '<pre class="ord-pre">'+esc(orderText(k))+'</pre>'+
+    '</div>';
   }).join("");
   $("result").classList.add("show");
 }
 $("btn-create").addEventListener("click",createKeys);
-$("note").addEventListener("keydown",function(e){if(e.key==="Enter")createKeys();});
-$("r-list").addEventListener("click",function(e){var b=e.target.closest("button[data-copy]");if(b)doCopy(b.getAttribute("data-copy"),"key");});
-$("r-copyall").addEventListener("click",function(){doCopy(lastCreated.join("\n"),lastCreated.length+" key");});
+["buyer","ocode","note"].forEach(function(id){$(id).addEventListener("keydown",function(e){if(e.key==="Enter")createKeys();});});
+$("r-list").addEventListener("click",function(e){
+  var bk=e.target.closest("button[data-copy-key]");
+  if(bk){doCopy(bk.getAttribute("data-copy-key"),"key");return;}
+  var bo=e.target.closest("button[data-copy-order]");
+  if(bo){
+    var k=lastCreated.find(function(x){return x.key===bo.getAttribute("data-copy-order");});
+    if(k)doCopy(orderText(k),"đơn hàng");
+  }
+});
+$("r-copyall").addEventListener("click",function(){doCopy(lastCreated.map(function(k){return k.key;}).join("\n"),lastCreated.length+" key");});
+$("r-copyorders").addEventListener("click",function(){doCopy(lastCreated.map(orderText).join("\n\n"),lastCreated.length+" đơn hàng");});
 $("r-close").addEventListener("click",function(){$("result").classList.remove("show");});
 
 /* ---------- export + purge ---------- */
@@ -856,7 +1024,7 @@ function buildSuggestions(){
   var seen={};
   for(var i=0;i<KEYS.length&&suggItems.length<7;i++){
     var k=KEYS[i];
-    [["Key",k.key,true],["Ghi chú",k.note,false],["HWID",k.bound_hwid,true]].forEach(function(f){
+    [["Key",k.key,true],["Đơn",k.order_code,true],["Khách",k.buyer,false],["Ghi chú",k.note,false],["HWID",k.bound_hwid,true]].forEach(function(f){
       if(!f[1]||suggItems.length>=7)return;
       var id=f[0]+"|"+f[1];
       if(!seen[id]&&fold(f[1]).indexOf(qf)>=0){seen[id]=1;suggItems.push({type:f[0],text:f[1],mono:f[2]});}
@@ -911,11 +1079,44 @@ function spy(){
 }
 window.addEventListener("scroll",spy,{passive:true});
 
-/* ---------- đổi mật khẩu ---------- */
-$("pw-show").addEventListener("change",function(){
-  var t=this.checked?"text":"password";
-  ["pw-old","pw-new","pw-new2"].forEach(function(id){$(id).type=t;});
+/* ---------- đổi mật khẩu: hiện/ẩn từng ô + độ mạnh + khớp ---------- */
+function pwToggle(id){
+  var inp=$(id),btn=document.querySelector('.pw-eye[data-for="'+id+'"]');
+  var show=inp.type==="password";
+  inp.type=show?"text":"password";
+  if(btn)btn.classList.toggle("on",show);
+}
+Array.prototype.forEach.call(document.querySelectorAll(".pw-eye"),function(b){
+  b.addEventListener("click",function(){pwToggle(b.getAttribute("data-for"));});
 });
+function pwStrength(v){
+  var s=0;
+  if(v.length>=8)s++;
+  if(/[A-Z]/.test(v))s++;
+  if(/[0-9]/.test(v))s++;
+  if(/[^A-Za-z0-9]/.test(v))s++;
+  return s;
+}
+var PW_LABEL=["","Yếu","Trung bình","Khá","Mạnh"];
+function paintPw(){
+  var v=$("pw-new").value,s=pwStrength(v);
+  var bar=$("pw-bar");bar.className="b"+s;bar.style.width=(s/4*100)+"%";
+  $("pw-strength-text").textContent=v?PW_LABEL[s]:"";
+  document.querySelectorAll(".pw-rules li").forEach(function(li){
+    var r=li.getAttribute("data-r"),ok=false;
+    if(r==="len")ok=v.length>=8;
+    else if(r==="up")ok=/[A-Z]/.test(v);
+    else if(r==="num")ok=/[0-9]/.test(v);
+    else if(r==="sym")ok=/[^A-Za-z0-9]/.test(v);
+    li.classList.toggle("ok",ok);
+  });
+  var v2=$("pw-new2").value,m=$("pw-match");
+  if(!v2){m.textContent="";m.className="match";}
+  else if(v2===v){m.textContent="Khớp mật khẩu ✓";m.className="match ok";}
+  else{m.textContent="Mật khẩu nhập lại chưa khớp ✗";m.className="match bad";}
+}
+$("pw-new").addEventListener("input",paintPw);
+$("pw-new2").addEventListener("input",paintPw);
 async function changePw(){
   var o=$("pw-old").value,n=$("pw-new").value,n2=$("pw-new2").value;
   if(!o||!n){toast("Hãy nhập đầy đủ các ô mật khẩu",true);return;}
@@ -924,7 +1125,11 @@ async function changePw(){
   var btn=$("btn-pw");btn.disabled=true;
   var res=await api("/api/admin/change_password",{old_password:o,new_password:n});
   btn.disabled=false;
-  if(res&&res.ok){["pw-old","pw-new","pw-new2"].forEach(function(id){$(id).value="";});toast("Đã đổi mật khẩu thành công");}
+  if(res&&res.ok){
+    ["pw-old","pw-new","pw-new2"].forEach(function(id){$(id).value="";});
+    paintPw();
+    toast("Đã đổi mật khẩu thành công");
+  }
 }
 $("btn-pw").addEventListener("click",changePw);
 ["pw-old","pw-new","pw-new2"].forEach(function(id){$(id).addEventListener("keydown",function(e){if(e.key==="Enter")changePw();});});
@@ -932,7 +1137,7 @@ $("btn-pw").addEventListener("click",changePw);
 loadKeys();
 setInterval(function(){
   var a=document.activeElement;
-  if(a&&(a.tagName==="SELECT"||a.id==="q"))return;
+  if(a&&(a.tagName==="SELECT"||a.id==="q"||a.tagName==="TEXTAREA"))return;
   loadKeys();
 },5000);
 })();
@@ -984,7 +1189,7 @@ select{background:var(--bg);color:var(--text);border:1px solid var(--border);bor
 .key-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:6px;margin-top:10px}
 .key-btn{background:var(--surface2);color:var(--muted);border:1px solid var(--border);padding:9px 6px;font-size:12px;border-radius:9px;text-align:center;cursor:pointer;transition:.15s}
 .key-btn.active{background:rgba(25,227,177,.14);color:var(--accent);border-color:var(--accent);font-weight:700}
-.err-card{text-align:center;padding:34px 18px;color:var(--warn)}
+.err-card{text-align:center;padding:34px 18px;color:var(--warn);line-height:1.7}
 .footer{position:fixed;left:0;right:0;bottom:0;background:rgba(11,15,20,.92);backdrop-filter:blur(10px);border-top:1px solid var(--border);padding:10px 16px}
 .footin{max-width:760px;margin:0 auto;display:flex;align-items:center;gap:12px;justify-content:space-between}
 .footin .hint{font-size:11px;color:var(--muted)}
@@ -1299,10 +1504,12 @@ def api_admin_export():
     buf = io.StringIO()
     buf.write("\ufeff")  # BOM để Excel hiển thị tiếng Việt đúng
     w = csv.writer(buf)
-    w.writerow(["key", "duration_type", "mode", "locked", "created_at",
-                "expires_at", "bound_hwid", "active_hwid", "last_seen", "note"])
+    w.writerow(["key", "order_code", "buyer", "duration_type", "mode", "locked",
+                "created_at", "expires_at", "bound_hwid", "active_hwid",
+                "last_seen", "note"])
     for k in keys:
-        w.writerow([k.get("key"), k.get("duration_type"), k.get("mode"),
+        w.writerow([k.get("key"), k.get("order_code") or "", k.get("buyer") or "",
+                    k.get("duration_type"), k.get("mode"),
                     int(bool(k.get("locked"))), k.get("created_at"), k.get("expires_at"),
                     k.get("bound_hwid") or "", k.get("active_hwid") or "",
                     k.get("last_seen"), k.get("note") or ""])
@@ -1321,6 +1528,8 @@ def api_admin_create():
     mode = body.get("mode", "single_hwid")
     if mode not in ("single_hwid", "multi_single_online"):
         mode = "single_hwid"
+    buyer = str(body.get("buyer", ""))[:80]
+    order_code_in = str(body.get("order_code", "")).strip()[:40]
     note = str(body.get("note", ""))[:120]
     try:
         count = int(body.get("count", 1))
@@ -1338,6 +1547,7 @@ def api_admin_create():
             code = generate_key_code()
             while code in db["keys"]:
                 code = generate_key_code()
+            oc = order_code_in or generate_order_code(db)
             db["keys"][code] = {
                 "key": code,
                 "duration_type": dur,
@@ -1349,9 +1559,20 @@ def api_admin_create():
                 "active_hwid": None,
                 "active_session": None,
                 "last_seen": None,
-                "note": note,
+                "buyer": buyer,
+                "order_code": oc,
+                "note": note or buyer,
             }
-            created.append(code)
+            created.append({
+                "key": code,
+                "buyer": buyer,
+                "order_code": oc,
+                "created_at": now,
+                "expires_at": exp,
+                "duration_type": dur,
+                "mode": mode,
+                "note": note or buyer,
+            })
 
     _mutate_db(handler)
     return jsonify({"ok": True, "created": created})
