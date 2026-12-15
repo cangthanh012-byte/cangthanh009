@@ -5,16 +5,28 @@ import uuid
 import secrets
 import threading
 from datetime import datetime
+from werkzeug.security import generate_password_hash, check_password_hash
 from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
 
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:
+    psycopg2 = None
+
 app = Flask(__name__)
-app.secret_key = secrets.token_hex(32)
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
 DB_FILE = "keys_db.json"
 DB_LOCK = threading.Lock()
 
-ADMIN_USER = "cang2008"
-ADMIN_PASS = "Tcang2008@"
+ADMIN_USER = os.environ.get("ADMIN_USER", "cang2008")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "Tcang2008@")
+ADMIN_FILE = "admin_cfg.json"
+ADMIN_LOCK = threading.Lock()
+MIN_PASS_LEN = 8
 
 DURATION_MAP = {
     "24h": 24 * 3600,
@@ -53,7 +65,66 @@ DEFAULT_REMOTE_CFG = {
     "noricoi_enable": False,
 }
 
+def _use_pg():
+    return bool(DATABASE_URL and psycopg2 is not None)
+
+def _pg_conn():
+    sslmode = "require" if ("localhost" not in DATABASE_URL and "127.0.0.1" not in DATABASE_URL) else "prefer"
+    return psycopg2.connect(DATABASE_URL, sslmode=sslmode)
+
+def init_storage():
+    if not _use_pg():
+        return
+    with DB_LOCK:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS app_state (
+                        k TEXT PRIMARY KEY,
+                        v JSONB NOT NULL,
+                        updated_at DOUBLE PRECISION NOT NULL
+                    )
+                """)
+            conn.commit()
+
+def _pg_get_json(key_name, default_val):
+    init_storage()
+    with DB_LOCK:
+        with _pg_conn() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT v FROM app_state WHERE k = %s", (key_name,))
+                row = cur.fetchone()
+                if not row:
+                    return default_val
+                return row["v"]
+
+def _pg_set_json(key_name, val):
+    init_storage()
+    payload = json.dumps(val, ensure_ascii=False)
+    now = time.time()
+    with DB_LOCK:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO app_state (k, v, updated_at)
+                    VALUES (%s, %s::jsonb, %s)
+                    ON CONFLICT (k) DO UPDATE
+                    SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at
+                """, (key_name, payload, now))
+            conn.commit()
+
 def load_db():
+    if _use_pg():
+        try:
+            data = _pg_get_json("keys_db", {"keys": {}, "remotes": {}})
+            if not isinstance(data, dict):
+                return {"keys": {}, "remotes": {}}
+            data.setdefault("keys", {})
+            data.setdefault("remotes", {})
+            return data
+        except Exception:
+            return {"keys": {}, "remotes": {}}
+
     with DB_LOCK:
         if not os.path.exists(DB_FILE):
             return {"keys": {}, "remotes": {}}
@@ -69,9 +140,47 @@ def load_db():
             return {"keys": {}, "remotes": {}}
 
 def save_db(data):
+    if _use_pg():
+        _pg_set_json("keys_db", data)
+        return
+
     with DB_LOCK:
         with open(DB_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4, ensure_ascii=False)
+
+def _load_admin_hash():
+    if _use_pg():
+        try:
+            cfg = _pg_get_json("admin_cfg", {})
+            h = cfg.get("pass_hash") if isinstance(cfg, dict) else None
+            return h if isinstance(h, str) and h else None
+        except Exception:
+            return None
+
+    with ADMIN_LOCK:
+        try:
+            with open(ADMIN_FILE, "r", encoding="utf-8") as f:
+                h = json.load(f).get("pass_hash")
+                return h if isinstance(h, str) and h else None
+        except Exception:
+            return None
+
+def _save_admin_hash(pw_hash):
+    if _use_pg():
+        _pg_set_json("admin_cfg", {"pass_hash": pw_hash, "updated_at": time.time()})
+        return
+
+    with ADMIN_LOCK:
+        tmp = ADMIN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pass_hash": pw_hash, "updated_at": time.time()}, f)
+        os.replace(tmp, ADMIN_FILE)
+
+def verify_admin_password(pw):
+    pw_hash = _load_admin_hash()
+    if pw_hash:
+        return check_password_hash(pw_hash, pw)
+    return secrets.compare_digest(pw.encode("utf-8"), ADMIN_PASS.encode("utf-8"))
 
 def generate_key_code(prefix="QUASAR"):
     raw = secrets.token_hex(4).upper()
@@ -245,8 +354,11 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
 #toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:60}
 .toast{background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--accent);padding:10px 14px;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.5);animation:pop .2s ease}
 .toast.err{border-left-color:var(--danger)}
-@media(max-width:980px){.form{grid-template-columns:1fr 1fr}.form .f.wide{grid-column:1/-1}nav{display:none}.user span{display:none}}
+.pwform{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:12px;align-items:end}
+.hint{color:var(--muted);font-size:12px;margin-top:10px}
+@media(max-width:980px){.pwform{grid-template-columns:1fr 1fr}.form{grid-template-columns:1fr 1fr}.form .f.wide{grid-column:1/-1}nav{display:none}.user span{display:none}}
 @media(max-width:760px){
+ .pwform{grid-template-columns:1fr}
  .wrap{padding:0 12px 50px}.topbar .in{padding:10px 12px}
  .form{grid-template-columns:1fr}
  .count{margin-left:0;width:100%}
@@ -265,6 +377,7 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
     <a href="#overview" class="on">Tổng quan</a>
     <a href="#create">Tạo key</a>
     <a href="#keys">Danh sách key</a>
+    <a href="#account">Đổi mật khẩu</a>
   </nav>
   <div class="user"><span>Admin: <b>{{ admin_user }}</b></span><a class="logout" href="{{ url_for('logout') }}">Đăng xuất</a></div>
 </div></header>
@@ -332,6 +445,17 @@ code.key{font-family:var(--mono);font-weight:700;font-size:13px;color:var(--acce
         <tbody id="tbody"></tbody>
       </table>
     </div>
+  </section>
+
+  <section id="account" class="card">
+    <h3>Đổi mật khẩu admin <small>Tài khoản: {{ admin_user }}</small></h3>
+    <div class="pwform">
+      <div class="f"><label for="pw-old">Mật khẩu hiện tại</label><input id="pw-old" type="password" autocomplete="current-password"></div>
+      <div class="f"><label for="pw-new">Mật khẩu mới</label><input id="pw-new" type="password" autocomplete="new-password" placeholder="Tối thiểu 8 ký tự"></div>
+      <div class="f"><label for="pw-new2">Nhập lại mật khẩu mới</label><input id="pw-new2" type="password" autocomplete="new-password"></div>
+      <button class="btn-green" id="btn-pw">Đổi mật khẩu</button>
+    </div>
+    <div class="hint"><label><input type="checkbox" id="pw-show" style="width:auto;margin-right:6px">Hiện mật khẩu</label></div>
   </section>
 </div>
 <div id="toasts"></div>
@@ -591,6 +715,24 @@ function spy(){
 }
 window.addEventListener("scroll",spy,{passive:true});
 
+/* ---------- đổi mật khẩu ---------- */
+$("pw-show").addEventListener("change",function(){
+  var t=this.checked?"text":"password";
+  ["pw-old","pw-new","pw-new2"].forEach(function(id){$(id).type=t;});
+});
+async function changePw(){
+  var o=$("pw-old").value,n=$("pw-new").value,n2=$("pw-new2").value;
+  if(!o||!n){toast("Hãy nhập đầy đủ các ô mật khẩu",true);return;}
+  if(n.length<8){toast("Mật khẩu mới tối thiểu 8 ký tự",true);return;}
+  if(n!==n2){toast("Mật khẩu nhập lại không khớp",true);return;}
+  var btn=$("btn-pw");btn.disabled=true;
+  var res=await api("/api/admin/change_password",{old_password:o,new_password:n});
+  btn.disabled=false;
+  if(res&&res.ok){["pw-old","pw-new","pw-new2"].forEach(function(id){$(id).value="";});toast("Đã đổi mật khẩu thành công");}
+}
+$("btn-pw").addEventListener("click",changePw);
+["pw-old","pw-new","pw-new2"].forEach(function(id){$(id).addEventListener("keydown",function(e){if(e.key==="Enter")changePw();});});
+
 loadKeys();
 setInterval(function(){
   var a=document.activeElement;
@@ -766,7 +908,7 @@ def login():
     if request.method == "POST":
         u = request.form.get("username", "").strip()
         p = request.form.get("password", "")
-        if u == ADMIN_USER and p == ADMIN_PASS:
+        if u == ADMIN_USER and verify_admin_password(p):
             session["admin_logged_in"] = True
             return redirect(url_for("admin_panel"))
         error = "Sai tài khoản hoặc mật khẩu."
@@ -899,6 +1041,22 @@ def api_admin_delete():
     if key in db["keys"]:
         del db["keys"][key]
         save_db(db)
+    return jsonify({"ok": True})
+
+@app.route("/api/admin/change_password", methods=["POST"])
+def api_admin_change_password():
+    if not is_admin():
+        return jsonify({"ok": False}), 401
+    body = request.get_json(force=True, silent=True) or {}
+    old = str(body.get("old_password", ""))
+    new = str(body.get("new_password", ""))
+    if not verify_admin_password(old):
+        return jsonify({"ok": False, "msg": "Mật khẩu hiện tại không đúng."}), 400
+    if len(new) < MIN_PASS_LEN or len(new) > 128:
+        return jsonify({"ok": False, "msg": f"Mật khẩu mới phải từ {MIN_PASS_LEN} đến 128 ký tự."}), 400
+    if new == old:
+        return jsonify({"ok": False, "msg": "Mật khẩu mới phải khác mật khẩu hiện tại."}), 400
+    _save_admin_hash(generate_password_hash(new))
     return jsonify({"ok": True})
 
 def _check_key_validity(item, now):
@@ -1092,3 +1250,4 @@ def api_remote_set():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
+```[cite: 3, 4]
